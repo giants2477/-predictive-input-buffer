@@ -1,10 +1,18 @@
-// Click Before Frames | Guard | GD 2.2091 / Geode 6 | C++20
-// Use as the only implementation. Platformer is bypassed.
-// Set CBF_REPORT to 1 for one summary in the Geode log on level exit.
-// A survived forecast is not proof that the original click would have killed.
-// Set CBF_STRICT_RHYTHM to 1 to check every opposite input time up to
-// 40 nominal steps for dual and cadence predictions. This can veto saves.
-// CBF_EXTRA_PROBES controls the fallback search, independent of this guard.
+// Click Before Frames | Guard 2 | classic | C++20 | target GD 2.2091 / Geode 6
+// Use this file as the only implementation. See README for optional test builds.
+// Strict mode adds a single-opposite-edge sweep. No ghost proves a live save.
+#ifndef CBF_TRACE
+#define CBF_TRACE 0
+#endif
+#ifndef CBF_REPLAY
+#define CBF_REPLAY 0
+#endif
+#ifndef CBF_PROFILE
+#define CBF_PROFILE 0
+#endif
+#ifndef CBF_BUDGET_US
+#define CBF_BUDGET_US 650
+#endif
 #ifndef CBF_STRICT_RHYTHM
 #define CBF_STRICT_RHYTHM 0
 #endif
@@ -28,6 +36,10 @@
 #include <Geode/modify/RingObject.hpp>
 
 #include <utility>
+#include <limits>
+#if CBF_REPLAY
+#include "cbf_case.hpp"
+#endif
 #include <algorithm>
 #include <functional>
 #include <cstddef>
@@ -47,10 +59,10 @@ namespace {
     constexpr int FIXED_BUFFER_TICKS = 4;
 
     constexpr int SPAM_STREAK = 3;
-    // Advanced search is optional. This bounds candidate forecasts only.
-    // Safety comparisons and the cooperative clock still apply independently.
+    // Default search permits eight basic forecasts plus these extra trials.
+    // Strict mode uses the clock and its bounded sweep instead of the trial cap.
 #ifndef CBF_EXTRA_PROBES
-#define CBF_EXTRA_PROBES 56
+#define CBF_EXTRA_PROBES 72
 #endif
     constexpr bool strictRhythm=CBF_STRICT_RHYTHM != 0;
     constexpr int EXTRA_PROBES = std::clamp(int(CBF_EXTRA_PROBES),0,96);
@@ -118,6 +130,9 @@ namespace {
         int ticksLeft;
         bool down;
         int elapsed = 0;
+#if CBF_TRACE
+        unsigned id=0;
+#endif
     };
 
     struct EdgeQueue {
@@ -133,13 +148,14 @@ namespace {
         }
         // Preserve order. Move earlier edges forward only when space runs out.
         // If all slots are occupied the caller must emit the oldest edge now.
-        bool append(int delay, bool down) {
+        bool append(int delay, bool down, int spent=0) {
             if (count && entries[count - 1].down == down) return true;
-            if (count == static_cast<int>(entries.size())) return false;
-            delay = std::clamp(delay, 0, FIXED_BUFFER_TICKS);
-            if (count) delay = std::min(FIXED_BUFFER_TICKS,
-                std::max(delay, entries[count - 1].ticksLeft + 1));
-            entries[count++] = {delay, down};
+            spent=std::clamp(spent,0,FIXED_BUFFER_TICKS);
+            int last=FIXED_BUFFER_TICKS-spent;
+            if (count>last) return false;
+            delay=std::clamp(delay,0,last);
+            if (count) delay=std::min(last,std::max(delay,entries[count-1].ticksLeft+1));
+            entries[count++]={delay,down,spent};
             for (int i = count - 2; i >= 0; --i) {
                 int limit = entries[i + 1].ticksLeft - 1;
                 if (entries[i].ticksLeft <= limit) break;
@@ -207,7 +223,41 @@ namespace {
         }
     };
 
+    // Nominal intervals, newest first. A single unusual interval is useful
+    // evidence, but does not erase the possibility of returning to tempo.
+    struct Estimate {
+        int primary=-1, alternate=-1;
+        bool change=false, regular=false;
+    };
+    Estimate estimate(HoldStats const& s, int now) {
+        Estimate e;
+        if (s.last<0 || now<s.last || now-s.last>480 || !s.count) return e;
+        int a[6]{};
+        int n=std::min(6,s.count);
+        for (int j=0;j<n;++j) a[j]=s.history[(s.head+12-1-j)%12];
+        int recent=a[0];
+        if (n>=4 && std::abs(recent-a[2])<=1 && std::abs(a[1]-a[3])<=1 &&
+            std::abs(recent-a[1])>=3) {
+            e={a[1],recent,false,true};
+        } else if (n>=3 && (recent-a[1])*(a[1]-a[2])>0 &&
+                   std::abs(recent-2*a[1]+a[2])<=1 &&
+                   std::abs(recent-a[1])<=std::max(4,recent/3)) {
+            e={std::max(1,2*recent-a[1]),recent,false,true};
+        } else {
+            int prior=n>=4 ? a[1]+a[2]+a[3]-std::min({a[1],a[2],a[3]})-
+                std::max({a[1],a[2],a[3]}) : a[1];
+            int mid=s.cadence(now);
+            bool change=n>=3 && std::abs(recent-prior)>std::max(2,prior/4);
+            e={change || mid<0 ? recent : mid,change ? prior : recent,change,
+                !change && (mid>0 || (n>=2 && std::abs(recent-a[1])<=1))};
+        }
+        for (int* d:{&e.primary,&e.alternate}) if (*d<=0 || *d>96) *d=-1;
+        if (e.alternate==e.primary) e.alternate=-1;
+        return e;
+    }
+
     struct Counters {
+        uint64_t changes=0, reused=0, workLimit=0, excluded[2][5]{};
         uint64_t inputs = 0, deferred = 0, overflows = 0, trials = 0;
         uint64_t timeouts = 0, unsupported = 0, earlyDeaths = 0, steps = 0;
         uint64_t routeUses=0, motifUses=0, extraChoices=0;
@@ -231,6 +281,8 @@ namespace {
             return (h^(h>>16)) & 1023u;
         }
     };
+    struct DelayHint { Route key{}; unsigned attempt=0; int delay=0; };
+    std::array<DelayHint,1024> delayHints{};
     struct Landmark {
         Route key{};
         unsigned attempt=0;
@@ -306,6 +358,7 @@ namespace {
     };
 
     struct ChannelState {
+        unsigned context=0;
         Rhythm rhythm;
         EdgeQueue queue;
         int shift = 0;
@@ -327,6 +380,8 @@ namespace {
 
         void fullReset() {
             rhythm={};
+            context=0;
+            holds={}; gaps={};
             resetPending();
             realInput = false;
             appliedInput = false;
@@ -360,6 +415,7 @@ namespace {
 
         bool simulating = false;
         bool injecting = false;
+        int deathLane=-1;
         bool ghostDied = false;
         bool ghostHitPortal = false;
         bool ghostSwitched = false;
@@ -376,8 +432,8 @@ namespace {
         float tickLength = TICK;
 
         // Cooperative per-click time checks
-        static constexpr double budgetMs = 0.65;
-        static constexpr double hardBudgetMs = 1.00;
+        static constexpr double budgetMs = std::clamp(int(CBF_BUDGET_US),100,5000)/1000.;
+        static constexpr double hardBudgetMs = budgetMs+0.35;
         static constexpr bool predictMovers = true;
         static constexpr bool predictTriggers = true;
         static constexpr bool portalPredict = true;
@@ -413,8 +469,52 @@ namespace {
     // -------------------------------------------------------------------------
     std::chrono::steady_clock::time_point clickStart;
 
+#if CBF_REPLAY && CBF_TRACE
+#error Build capture and replay separately
+#endif
     int clickTimerDepth = 0;
     int tickCount = 0;
+#if CBF_TRACE
+    unsigned eventId=0;
+    bool traceClosed=false;
+    int traceOrigin=0;
+    void traceBegin(PlayLayer* l) {
+        eventId=0;traceClosed=false;
+        traceOrigin=tickCount;
+        geode::log::info("CBF2 B {} {}",attempt,l->m_objects?l->m_objects->count():0u);
+    }
+    void traceEnd() {
+        if (!traceClosed) geode::log::info("CBF2 Z {} {} {}",attempt,tickCount-traceOrigin,eventId);
+        traceClosed=true;
+    }
+#endif
+#if CBF_PROFILE
+    namespace profile {
+        using Clock=std::chrono::steady_clock;
+        enum Part { Setup, Collision, Trigger, Restore, Count };
+        double us[Count]{};
+        struct Scope {
+            Part part;
+            Clock::time_point start=Clock::now();
+            ~Scope(){ us[part]+=std::chrono::duration<double,std::micro>(Clock::now()-start).count(); }
+        };
+        struct Sample {
+            bool dual;
+            uint64_t trials=stats.trials;
+            Clock::time_point start=Clock::now();
+            explicit Sample(bool both):dual(both){ for (double& u:us) u=0; }
+            ~Sample() {
+                double all=std::chrono::duration<double,std::micro>(Clock::now()-start).count();
+                geode::log::info("CBF2 M {} {} {} {} {} {} {}",int(dual),all,us[Setup],us[Collision],
+                    us[Trigger],us[Restore],stats.trials-trials);
+            }
+        };
+    }
+#define CBF_MEASURE(part) profile::Scope timed##part{profile::part}
+#else
+#define CBF_MEASURE(part) ((void)0)
+#endif
+
 
     // A new real edge censors the preceding observation. Never claim it as
     // a save: the undelayed path was simulated, not played in a second world.
@@ -724,7 +824,7 @@ namespace {
                     moveGroups.push_back(t->m_targetGroupID);
                 }
             }
-            if (id == 901 || id == 1346 || id == 1049 || id == 1268 || id == 1616) {
+            if (isMoverTriggerID(id) || id == 1049 || id == 1268 || id == 1616) {
                 auto* t = typeinfo_cast<EffectGameObject*>(object);
                 if (!t) continue;
                 if (!t->m_isSpawnTriggered) {
@@ -1302,7 +1402,8 @@ namespace {
                 continue;
             }
             bool rotate = (t->m_objectID == 1346);
-            if (plainTrigger(t, rotate)) {
+            if (!plainTrigger(t,rotate)) { buf.incomplete=true; return; }
+            {
                 addMove(t, 0.0, rotate ? TriggerKind::Rotate : TriggerKind::Move, true, -elapsed, false, {}, true);
             }
         }
@@ -1322,7 +1423,7 @@ namespace {
                 if (!object || ++seen > 64 || ++totalChainVisited > 160) { buf.incomplete = true; break; }
                 if (static_cast<int>(scriptedMoves.size()) >= SCRIPTED_TRIGGER_LIMIT) { buf.incomplete = true; break; }
                 int id = object->m_objectID;
-                if (id != 901 && id != 1346 && id != 1049 && id != 1268 && id != 1616) continue;
+                if (!isMoverTriggerID(id) && id != 1049 && id != 1268 && id != 1616) continue;
                 auto* c = typeinfo_cast<EffectGameObject*>(object);
                 if (!c) { buf.incomplete = true; return; }
                 if (!c->m_isSpawnTriggered) continue;
@@ -1333,7 +1434,7 @@ namespace {
                     if (c->m_targetGroupID > 0) addMove(c, x, TriggerKind::Toggle, armed, when, touch, tr);
                 } else if (id == 1616) {
                     if (c->m_targetGroupID > 0) addMove(c, x, TriggerKind::Stop, armed, when, touch, tr);
-                } else if (plainTrigger(c, id == 1346)) {
+                } else if ((id==901 || id==1346) && plainTrigger(c, id == 1346)) {
                     addMove(c, x, id == 1346 ? TriggerKind::Rotate : TriggerKind::Move, armed, when, touch, tr);
                 } else {
                     buf.incomplete = true;
@@ -1639,6 +1740,7 @@ namespace {
     struct ScopedClickWorld {
         ScopedClickWorld(PlayLayer* layer, PlayerObject* p1, int maxTicks) {
             if (++clickWorldDepth == 1) {
+                CBF_MEASURE(Setup);
                 collectMoversOnce();
                 collectScriptedOnce(layer, p1, maxTicks);
             }
@@ -1722,9 +1824,9 @@ namespace {
     }
 
     void pressGhost(PlayerObject* ghost, bool down) {
+        if (down && (ghost->m_controlsDisabled || ghost->m_isLocked)) return;
         (ghost == buf.ghost1 ? buf.held1 : buf.held2) = down;
         if (down) {
-            if (ghost->m_controlsDisabled || ghost->m_isLocked) return;
             ghost->pushButton(PlayerButton::Jump);
         } else {
             ghost->releaseButton(PlayerButton::Jump);
@@ -2059,6 +2161,10 @@ namespace {
             buf.realRect1 = buf.realRect2;
             buf.g1IsRealP2 = true;
             buf.ghost1->m_isSecondPlayer = false;
+            buf.redirected=true; // Requery with the promoted player, not the inactive copy.
+            // Activation history remains on its original lane. New P1 contacts
+            // use the promoted lane's live held input and contact masks.
+            buf.ghost1->m_holdingButtons[static_cast<int>(PlayerButton::Jump)]=buf.held1;
         }
         buf.simSecond = false;
         buf.ghostSwitched = true;
@@ -2070,7 +2176,7 @@ namespace {
         if (object->m_objectType != GameObjectType::DualPortal) return false;
         if (buf.simSecond) return true;
         if (buf.owner && buf.owner->m_level && buf.owner->m_level->m_twoPlayerMode)
-            return false; // A second independent input stream cannot be inferred.
+            return false; // Unknown routing across independent entry.
         if (g != buf.ghost1 || !buf.ghost2) return false;
         auto* g2 = buf.ghost2;
 
@@ -2141,6 +2247,7 @@ namespace {
         key.route=unsigned(down) | (unsigned(isPlayer1)<<1) | (unsigned(target==second)<<2)
             | (unsigned(second && layer->m_level && layer->m_level->m_twoPlayerMode)<<3);
         unsigned shape=key.route;
+        unsigned context=key.route&~1u;
         for (int lane=0; lane<(second?2:1); ++lane) {
             auto* p=lane?second:first;
             auto pos=p->getPosition();
@@ -2156,6 +2263,27 @@ namespace {
             if (!(speed>=-100.f && speed<=100.f)) { history={}; return; }
             key.flags[lane]=flags | (static_cast<unsigned>(std::lround((speed+100.f)*64.f))<<11);
             shape|=mode<<(4+lane*4);
+            key.flags[lane]|=(unsigned(p->m_controlsDisabled)<<26) | (unsigned(p->m_isLocked)<<27)
+                | (unsigned(gameHolds(p))<<28);
+            context=(context*16777619u)^(key.flags[lane]&~((3u<<9)|(1u<<28)));
+            double v=static_cast<double>(p->m_yVelocity);
+            if (!std::isfinite(v)) { history={}; return; }
+            key.route=(key.route&15u) | (((key.route>>4)*16777619u ^
+                unsigned(std::lround(std::clamp(v,-128.,128.)*2.+256.)))<<4);
+        }
+        // Include active motion and spawn phase, not just position, in a practice key.
+        auto mix=[&](unsigned value) { key.route=(key.route&15u)|((((key.route>>4)*16777619u)^value)<<4); };
+        for (auto const& fm:firedMoves) if (fm.trigger && tickCount>=fm.tick &&
+            (tickCount-fm.tick)*buf.tickLength<=fm.trigger->m_duration*60.f+1.f)
+            mix(unsigned(fm.targetGroupID)*257u+unsigned(tickCount-fm.tick));
+        for (auto const& spawn:pendingSpawns) if (spawn.at>=tickCount)
+            mix(unsigned(spawn.group)*521u+unsigned(spawn.at-tickCount));
+        if (ch.context!=context || (history.start>=0 && tickCount-history.start>480)) {
+            ch.holds={}; ch.gaps={};
+            ch.gapTick=ch.pressTick=-1;
+            ch.rapid=0;ch.sinceInput=999;
+            history={};
+            ch.context=context;
         }
         history.observe(key,shape,tickCount,stepScale());
 
@@ -2268,6 +2396,7 @@ namespace {
     }
 
     inline void checkGhost(PlayLayer* layer, PlayerObject* ghost, float dt) {
+        CBF_MEASURE(Collision);
         if (ghost->m_collisionLogTop->count() > 0) ghost->m_collisionLogTop->removeAllObjects();
         if (ghost->m_collisionLogBottom->count() > 0) ghost->m_collisionLogBottom->removeAllObjects();
         if (ghost->m_collisionLogLeft->count() > 0) ghost->m_collisionLogLeft->removeAllObjects();
@@ -2295,6 +2424,8 @@ namespace {
         for (int hop=0; hop<5; ++hop) {
             buf.redirected = false;
             layer->checkCollisions(ghost,dt,false);
+            if (buf.redirected && ghost==buf.ghost2 && !buf.simSecond && buf.g1IsRealP2)
+                ghost=buf.ghost1;
             if (!buf.redirected || buf.ghostDied || buf.incomplete) return;
         }
         buf.incomplete = true;
@@ -2313,8 +2444,13 @@ namespace {
         EdgeQueue otherEdges{};
         bool initial[2]{};
         int nextPhysical = -1;  // absolute offset from the incoming edge
+        int secondPhysical=-1, peerPhysical=-1;
+        bool peerDown=false;
         EdgeQueue const* sequence = nullptr;
         int extension = 0;
+#if CBF_REPLAY
+        bool diagnostic=false;
+#endif
     };
 
     enum class Outcome { Clear, Death, Unknown, Timeout };
@@ -2324,6 +2460,7 @@ namespace {
         GameObject* rings[2]{};
         bool switched = false;
         RingPath paths[2]{};
+        int lane=-1;
         bool clear() const { return outcome == Outcome::Clear; }
     };
 
@@ -2331,6 +2468,7 @@ namespace {
     struct TrialScope {
         TrialScope() {
             buf.simulating = true;
+            buf.deathLane=-1;
             buf.ghostDied = buf.ghostHitPortal = buf.ghostSwitched = false;
             buf.transition = -1;
             buf.orb[0] = buf.orb[1] = nullptr;
@@ -2341,6 +2479,7 @@ namespace {
             ++stats.trials;
         }
         ~TrialScope() {
+            CBF_MEASURE(Restore);
             if (!scriptedObjects.empty()) restoreScriptedRunPositions();
             if (!movers.empty()) placeMovers(0);
             restoreObjects();
@@ -2366,9 +2505,70 @@ namespace {
             + (g->m_vehicleSize < 1.f ? 128u:0u) + (g->m_isDashing ? 256u:0u);
     }
 
-    Trial simulate(Forecast const& f, int delay, int hold) {
+#if CBF_REPLAY
+    // Compiled only for a local instrumented test. No automatic reset.
+    // The predictor observes a prefix once. Future edges are fed only to
+    // the independent diagnostic trial and the forced live branches.
+    namespace lab {
+        int run=-1,origin=0;
+        bool active=false,started=false;
+        int frame(){ return tickCount-origin; }
+        int delay(){ return run/2; }
+        int targetTick(){ return cbfcase::events[cbfcase::target].tick; }
+        void start(PlayLayer* layer,bool fresh) {
+            if (fresh) {run=-1;started=false;}
+            if (active && started) geode::log::info("CBF2 X {} reset",run);
+            if (started || run<0) ++run;
+            started=false;
+            origin=tickCount;
+            active=run<10 && layer->m_objects && layer->m_objects->count()==cbfcase::objects;
+            if (active) geode::log::info("CBF2 R {} {} {} {} {}",cbfcase::id,run,delay(),targetTick(),cbfcase::stop);
+        }
+        void stop(bool dead) {
+            if (!active) return;
+            geode::log::info("CBF2 E {} {} {}",run,frame(),int(dead));
+            active=false;
+        }
+        void state(bool ghost,int at,PlayerObject* a,PlayerObject* b) {
+            for (int lane=0;lane<(b?2:1);++lane) {
+                auto* p=lane?b:a;
+                unsigned flags=motionState(p) | (unsigned(gameHolds(p))<<10) |
+                    (unsigned(p->m_isOnGround)<<11) | (unsigned(p->m_controlsDisabled)<<12) |
+                    (unsigned(p->m_isLocked)<<13) | (unsigned(p->m_isOnSlope)<<14) |
+                    (unsigned(p->m_jumpBuffered)<<15);
+                auto v=p->getPosition();
+                geode::log::info("CBF2 {} {} {} {} {} {} {} {} {} {}",ghost?"G":"L",run,at,lane,flags,
+                    double(v.x),double(v.y),double(p->m_yVelocity),double(p->m_playerSpeed),double(p->m_vehicleSize));
+            }
+        }
+        int due(int index) {
+            return cbfcase::events[index].tick+(index==cbfcase::target ? delay() : 0);
+        }
+        void ghostInputs(int offset,int& cursor) {
+            while (cursor<cbfcase::size && due(cursor)==targetTick()+offset) {
+                auto e=cbfcase::events[cursor++];
+                bool independent=buf.simSecond && buf.owner->m_level && buf.owner->m_level->m_twoPlayerMode;
+                if (independent) {
+                    bool swap=GameManager::get()->getGameVariable("0010");
+                    pressGhost((bool(e.channel)^swap)?buf.ghost2:buf.ghost1,e.down);
+                } else {
+                    pressGhost(buf.ghost1,e.down);
+                    if (buf.simSecond) pressGhost(buf.ghost2,e.down);
+                }
+            }
+        }
+        int cursor=0;
+    }
+#endif
+
+    Trial simulate(Forecast const& f, int delay, int /*reserved*/) {
         if (clickOverTime()) return {Outcome::Timeout};
         TrialScope scope;
+#if CBF_REPLAY
+        int diagnosticCursor=cbfcase::target;
+#endif
+        {
+        CBF_MEASURE(Setup);
         buf.simSecond = f.players[1] != nullptr;
         buf.g1IsRealP2 = false;
         buf.realRect1 = f.players[0]->getObjectRect();
@@ -2384,6 +2584,7 @@ namespace {
         }
         if (!scriptedMoves.empty())
             resetScriptedForRun(buf.ghost1->getPositionX(), buf.ghost1->getPositionY());
+        }
         int other = 0, pending = 0;
         int limit = f.horizon;
         float dt = buf.tickLength;
@@ -2391,7 +2592,7 @@ namespace {
         auto finish = [&](Outcome result, int ticks) {
             stats.steps += ticks;
             return Trial{result,ticks,{buf.orb[0],buf.orb[1]},buf.ghostSwitched,
-                         {buf.paths[0],buf.paths[1]}};
+                         {buf.paths[0],buf.paths[1]},buf.deathLane};
         };
         auto input = [&](bool value) {
             if (f.mask & 1) pressGhost(buf.ghost1, value);
@@ -2407,6 +2608,7 @@ namespace {
             buf.simTick = tick;
             bool second = buf.simSecond;
             if (moving || scripted) {
+                CBF_MEASURE(Trigger);
                 double x = buf.ghost1->getPositionX(), y = buf.ghost1->getPositionY();
                 if (moving) placeMovers(tick+1, x, y);
                 if (scripted) {
@@ -2415,25 +2617,28 @@ namespace {
                     placeScripted(x, y);
                 }
             }
+#if CBF_REPLAY
+            if (f.diagnostic) lab::ghostInputs(tick,diagnosticCursor);
+            else
+#endif
+            {
             if (f.otherLane >= 0 && other < f.otherEdges.count &&
                 f.otherEdges.entries[other].ticksLeft + f.early == tick) {
                 if (!second) return finish(Outcome::Unknown,tick);
                 pressGhost(f.otherLane ? buf.ghost2 : buf.ghost1, f.otherEdges.entries[other++].down);
+            }
+            if (tick==f.peerPhysical) {
+                if (!second || f.otherLane<0) return finish(Outcome::Unknown,tick);
+                pressGhost(f.otherLane ? buf.ghost2 : buf.ghost1,f.peerDown);
             }
             if (f.sequence) {
                 if (pending < f.sequence->count && tick == f.sequence->entries[pending].ticksLeft + f.early)
                     input(f.sequence->entries[pending++].down);
             } else {
                 if (tick == delay) input(f.down);
-                if (f.nextPhysical >= 0) {
-                    // The next human edge is measured from now, not shifted
-                    // along with this candidate. Never send this edge live.
-                    if (tick == f.nextPhysical) input(!f.down);
-                } else if (hold > 0 && tick == delay + hold) {
-                    bool sustaining = ((f.mask & 1) && continuous(buf.ghost1)) ||
-                        (second && (f.mask & 2) && continuous(buf.ghost2));
-                    if (!sustaining) input(false);
-                }
+                if (tick==f.nextPhysical) input(!f.down);
+                if (tick==f.secondPhysical) input(f.down);
+            }
             }
             float step = tick == 0 ? dt * buf.firstStep : dt;
             advanceGhost(buf.ghost1, step);
@@ -2441,11 +2646,17 @@ namespace {
             if (!buf.ghostDied) checkGhost(f.layer, buf.ghost1, step);
             if (second && buf.simSecond && !buf.ghostDied) checkGhost(f.layer, buf.ghost2, step);
             if (buf.incomplete || buf.ghostHitPortal) return finish(Outcome::Unknown,tick);
-            if (buf.ghostDied || buf.ghost1->m_isDead || (buf.simSecond && buf.ghost2->m_isDead))
+            if (buf.ghostDied || buf.ghost1->m_isDead || (buf.simSecond && buf.ghost2->m_isDead)) {
+                if (buf.deathLane<0) buf.deathLane=buf.ghost1->m_isDead?0:1;
                 return finish(Outcome::Death,tick);
+            }
+#if CBF_REPLAY
+            if (f.diagnostic) lab::state(true,lab::targetTick()+tick+1,buf.ghost1,buf.simSecond?buf.ghost2:nullptr);
+#endif
             unsigned after = motionState(buf.ghost1) |
                 (buf.simSecond ? (motionState(buf.ghost2) << 12) : 0u);
             if (buf.transition == tick || before != after) {
+                buf.ghostSwitched=true;
                 int afterChange = st(72);
                 limit = std::min(f.horizon + f.extension,std::max(limit,tick+1+afterChange));
             }
@@ -2457,177 +2668,310 @@ namespace {
     // Preserve the sequence of ring activations observed on the original path.
     // Both lanes matter even if only one receives this edge.
     bool preserves(Trial const& now, Trial const& delayed) {
+        // A shorter clear path cannot disprove a later death after a portal.
+        if (delayed.clear() && (delayed.ticks<now.ticks ||
+            (!now.clear() && delayed.ticks==now.ticks))) return false;
         for (int i = 0; i < 2; ++i) {
             if (now.rings[i] && now.rings[i] != delayed.rings[i]) return false;
             if (!delayed.paths[i].startsWith(now.paths[i])) return false;
+            if (now.clear() && delayed.paths[i].count!=now.paths[i].count) return false;
         }
         return true;
     }
 
-    // Prefer the first safe window. For a continuous mode use its interior if
-    // three consecutive points succeeded. Avoid another run just to break ties.
-    template <typename Run>
-    int chooseDelay(int maxDelay, int hold, int alternate, bool center, Run&& run) {
-        auto now = run(0,hold);
-        if (now.outcome != Outcome::Death) return 0;
-        int best = 0;
-        int consecutive = 0;
-        Trial altNow{};
-        bool compared = false;
-        for (int k = 1; k <= maxDelay; ++k) {
-            auto result = run(k,hold);
-            if (result.outcome == Outcome::Timeout) break;
-            if (result.outcome == Outcome::Unknown) {
-                if (best) break;
-                continue;
-            }
-            if (result.outcome == Outcome::Death && result.ticks < k) {
-                ++stats.earlyDeaths;
-                break;
-            }
-            if (!result.clear() || !preserves(now,result)) {
-                if (best) break;
-                continue;
-            }
-            if (alternate != hold) {
-                if (!compared) {
-                    altNow = run(0,alternate);
-                    if (altNow.outcome != Outcome::Death) return 0;
-                    compared = true;
-                }
-                auto other = run(k,alternate);
-                if (other.outcome == Outcome::Timeout || other.outcome == Outcome::Unknown) break;
-                if (!other.clear() || !preserves(altNow,other)) {
-                    if (best) break;
-                    continue;
-                }
-            }
-            if (!best) best = k;
-            if (!center) break;
-            if (++consecutive == 3) { best = k-1; break; }
+    // Each row is one possible continuation of the physical input stream.
+    // A positive edge always uses the same origin, even for delay four.
+    struct Future {
+        int edge=-1, again=-1, other=-1;
+        bool operator==(Future const&) const = default;
+        int first() const {
+            return edge<0 ? other : other<0 ? edge : std::min(edge,other);
         }
-        return best;
+    };
+    struct Timing {
+        int primary=-1, alternate=-1, back=-1, peer=-1;
+        bool reliable=false, shift=false, dual=false, mixed=false, rapid=false;
+        bool continuousMode=false, robot=false;
+    };
+    Timing predictTiming(ChannelState const& ch, unsigned mode, bool down, int horizon,
+                         bool rapid, bool dual, bool mixed, bool flying, bool robot, bool pulse) {
+        auto const& r=ch.rhythm;
+        auto same=estimate(down ? ch.holds[mode] : ch.gaps[mode],tickCount);
+        auto opposite=estimate(down ? ch.gaps[mode] : ch.holds[mode],tickCount);
+        // Stable press-to-press (or release-to-release) time can be
+        // informative even when both half-cycles are individually noisy.
+        int cycle=-1;
+        if (r.count>=7) {
+            int lo=500,hi=0,sum=0;
+            for (int i=1;i<=3;++i) {
+                int pair=r.notes[r.count-2*i].duration+r.notes[r.count-2*i-1].duration;
+                lo=std::min(lo,pair);hi=std::max(hi,pair);sum+=pair;
+            }
+            int expected=(sum+1)/3-r.notes[r.count-1].duration;
+            if (hi-lo<=1 && expected>=1 && expected<=60) cycle=expected;
+        }
+        bool current=r.start==tickCount && (r.pending.route&1u)==unsigned(down);
+        bool location=current && r.forecast>0 && r.familiar;
+        bool change=same.change || opposite.change;
+        int p=same.primary, alt=same.alternate;
+        if (current && r.forecast>0 && (location || !change)) {
+            if (p!=r.forecast) alt=p;
+            p=r.forecast;
+            if (location) ++stats.routeUses; else ++stats.motifUses;
+        } else if (cycle>0 && !same.regular) {
+            alt=p; p=cycle;
+        } else if (opposite.change && !same.change && opposite.alternate>0 && p>0) {
+            // The just-completed gap/hold changed before this edge type did.
+            // Keep the old tempo as a competing hypothesis.
+            alt=p;
+            p=std::clamp(int(std::lround(double(p)*opposite.primary/opposite.alternate)),1,96);
+            if (opposite.primary<0) p=alt;
+        }
+        if (change) ++stats.changes;
+        if (p>0) ++stats.cadenceUses;
+        else if (down && !flying) p=robot ? 20 : pulse ? 7 : 12;
+        auto time=[&](int v){ return v>0 && st(v)<horizon ? st(v) : -1; };
+        bool reliable=location || (!change && (same.regular || (current && r.forecast>0)));
+        return {time(p),time(alt),time(opposite.primary),-1,reliable,change,
+                dual,mixed,rapid,flying,robot};
     }
 
-    // Edges are measured from the physical click. A future release or press
-    // is only a hypothesis. Never enqueue it. The two lanes share each trial.
-    template<class Evaluate>
-    int uncertainTiming(int maxDelay, int period, bool dual, bool center, bool familiar, Evaluate&& eval,
-                        bool mixed=false) {
-        constexpr int limit = FIXED_BUFFER_TICKS;
-        Trial coast[limit+1]{};
-        auto known = [](Trial const& t) { return t.clear() || t.outcome==Outcome::Death; };
-        auto next = [&](int k,int edge) {
-            auto const& c=coast[k];
-            // A later input cannot undo an earlier collision.
-            if (c.outcome==Outcome::Death && c.ticks<edge) return c;
-            return eval(k,edge);
+    // Relative weights prioritize potential saves. A single known spoiled
+    // safe input vetoes a candidate regardless of its weighted rescue count.
+    // The search never uses an untested future as evidence for a rescue.
+    template<class Eval>
+    int guardedSearch(int cap, Timing const& t, int horizon, int prior, Eval&& evaluate) {
+        struct Row { Future future; int weight; };
+        std::array<Row,20> rows{};
+        int n=0;
+        auto add=[&](Future f,int weight) {
+            if (f.edge==0 || f.edge>=horizon || f.again>=horizon || f.other>=horizon) return;
+            for (int i=0;i<n;++i) if (rows[i].future==f) {
+                rows[i].weight=std::max(rows[i].weight,weight);
+                return;
+            }
+            if (n<int(rows.size())) rows[n++]={f,weight};
         };
-        coast[0]=eval(0,-1);
-        if (coast[0].outcome!=Outcome::Death) return 0;
-        int first=coast[0].ticks;
-        auto beat=period>0?next(0,period):coast[0];
-        if (beat.outcome!=Outcome::Death) return 0;
-        bool eligible[limit+1]{};
-        int last=0, direct=0, score=0, width=0, latest=first;
-        for (int k=1;k<=maxDelay;++k) {
-            coast[k]=eval(k,-1);
-            auto const& c=coast[k];
-            if (!known(c)) return 0;
-            if (c.outcome==Outcome::Death && c.ticks<k) break;
-            auto t=period>0?next(k,period):c;
-            if (!known(t)) return 0;
-            last=k;
-            latest=std::max(latest,c.ticks);
-            if (width && (!c.clear() || !preserves(coast[0],c))) break;
-            if (t.ticks<beat.ticks || c.ticks<first || !preserves(beat,t) || !preserves(coast[0],c)) continue;
-            eligible[k]=true;
-            int weight=2*int(t.clear())+int(c.clear());
-            if (weight>score) { score=weight; direct=k; }
-            if (score==3) {
-                if (period>0 || !center) break;
-                if (!c.clear()) break;
-                if (++width==3) { direct=k-1; break; }
+        int p=t.primary;
+        bool second=p>0 && t.back>0 && p+t.back<horizon &&
+            (t.rapid || p+t.back<=st(32) || t.shift);
+        add({},p<0 ? 12 : t.reliable ? 3 : 7);
+        if (p>0) {
+            add({p},t.reliable ? (second ? 7 : 16) : 7);
+            if (second) add({p,p+t.back},t.reliable ? 15 : 6);
+        }
+        if (t.alternate>0) add({t.alternate},t.shift ? 7 : 3);
+        if (t.peer>0) {
+            add({-1,-1,t.peer},4);
+            if (p>0) add({p,-1,t.peer},10);
+            if (second) add({p,p+t.back,t.peer},8);
+        }
+        if (p>0) {
+            if (p>1) add({p-1},2);
+            add({p+1},2);
+            if (second && (t.shift || t.rapid)) {
+                if (p>1) add({p-1,p-1+t.back},2);
+                add({p+1,p+1+t.back},2);
             }
         }
-        if (direct) {
-            auto compatible=[&](int edge) {
-                if (edge<=0 || edge==period || edge>first) return true;
-                auto base=next(0,edge);
-                if (base.outcome==Outcome::Death) return true;
-                if (!base.clear() || edge<=direct) return false;
-                auto t=next(direct,edge);
-                return t.clear() && preserves(base,t);
-            };
-            // In mixed duals two different responses must survive the same
-            // input. Check every follow-up beyond the queue window, including
-            // on a first attempt. Strict mode also covers the fastest reversals.
-            int start=strictRhythm ? 1 : FIXED_BUFFER_TICKS+1;
-            int end=std::min(first,st(40));
-            if (strictRhythm || mixed) {
-                for (int edge=start;edge<=end;++edge) if (!compatible(edge)) return 0;
-            }
-            if (period<0) return direct;
-            // Probe neighboring beats. Test wider changes when the sustained
-            // path alone works or a location overrides the recent cadence.
-            int delta=std::max(3,period/4);
-            int radius=familiar?std::min(st(36),std::max(period,first-period)):
-                score==1?std::max(delta,st(8)):delta;
-            for (int j=1;j<=radius;++j) {
-                if (!familiar && j>(score==1?4:2) && j!=delta && j!=radius) continue;
-                for (int edge : {period-j,period+j}) {
-                    if ((strictRhythm || mixed) && edge>=start && edge<=end) continue;
-                    if (!compatible(edge)) return 0;
-                }
-            }
-            return direct;
+        if (t.robot && !t.reliable) {
+            add({st(6)},3);
+            add({st(20)},3);
         }
-        if (!last || EXTRA_PROBES==0) return 0;
-        // A failed cadence and failed sustained path can still hide a common
-        // window. Search near the forecast first, then across larger changes.
-        int lo=std::max(2,st(5)), hi=std::min(latest,st(dual?32:40));
-        if (familiar) {
-            lo=std::max(lo,period-2);
-            hi=std::min(hi,period+2);
+        // Check endings and early changes even without a learned tempo.
+        if (!t.reliable || t.shift || t.mixed) {
+            for (int at:{5,10,18,30}) add({st(at)},1);
         }
-        if (hi<lo) return 0;
-        int pivot=std::clamp(period>0?period:st(14),lo,hi);
+        auto known=[](Trial const& r){ return r.clear() || r.outcome==Outcome::Death; };
+        std::array<Trial,20> base{};
         int probes=0;
-        // Do not launch a large speculative search on an expensive level
-        // if the first few paths have already consumed most of the budget.
-        if (clickMs() >= Buffer::budgetMs * .60) return 0;
-        int const budget=EXTRA_PROBES;
-        auto tryEdge=[&](int edge) {
-            if (edge<lo || edge>hi || edge==period) return 0;
-            for (int k=1;k<=last && k<edge;++k) {
-                if (!eligible[k] || coast[k].ticks<edge) continue;
-                if (++probes>budget) return -1;
-                if ((probes&7)==0 && clickMs()>=Buffer::budgetMs*.75) return -1;
-                auto t=next(k,edge);
-                if (!known(t)) return -1;
-                if (!t.clear()) continue;
-                auto original=next(0,edge);
-                if (original.outcome!=Outcome::Death) return -1;
-                if (!preserves(original,t)) continue;
-                // Reject a speculative rescue when a different next edge
-                // would already keep the original input alive.
-                int guardLo=strictRhythm?1:std::max(2,st(5));
-                int guardHi=std::min(first,st(strictRhythm || mixed || !dual ? 40 : 32));
-                for (int at=guardLo;at<=guardHi;++at) {
-                    if (at==edge || at==period) continue;
-                    if (next(0,at).outcome!=Outcome::Death) return -1;
-                }
-                ++stats.extraChoices;
-                return k;
+        auto run=[&](int k,Future f, Trial const* coast)->Trial {
+            if (coast && coast->outcome==Outcome::Death && f.first()>coast->ticks) {
+                ++stats.reused;
+                return *coast;
             }
-            return 0;
+            if (++probes>8+EXTRA_PROBES && !strictRhythm) {
+                ++stats.workLimit;
+                return {Outcome::Timeout};
+            }
+            return evaluate(k,f);
         };
-        for (int n=0;n<=std::max(pivot-lo,hi-pivot);++n) {
-            int k=tryEdge(pivot-n);
-            if (!k && n) k=tryEdge(pivot+n);
-            if (k) return std::max(0,k);
+        // A follow-up cannot change a death that precedes it. Share the
+        // first transition across continuations with the same first edge.
+        auto next=[&](int k,int i,auto const& outcomes)->Trial {
+            auto f=rows[i].future;
+            if (f.again>0 || f.other>0) {
+                int split=f.again<0?f.other:f.other<0?f.again:std::min(f.again,f.other);
+                for (int j=1;j<i;++j) if (rows[j].future==Future{f.edge} &&
+                    outcomes[j].outcome==Outcome::Death && outcomes[j].ticks<split) {
+                    ++stats.reused;
+                    return outcomes[j];
+                }
+            }
+            return run(k,f,i?&outcomes[0]:nullptr);
+        };
+        int possible=0;
+        for (int i=0;i<n;++i) {
+            base[i]=next(0,i,base);
+            if (!known(base[i])) return 0;
+            if (!base[i].clear()) possible+=rows[i].weight;
         }
-        return 0;
+        if (!possible) return 0;
+        // Extra guard rows are safety checks only. Cache their immediate
+        // outcome across candidates. Only check until the first coast death.
+        std::array<int,88> guard{};
+        std::array<Trial,88> checked;
+        int ng=0, seen=0;
+        auto protect=[&](int edge) {
+            if (edge<1 || edge>=horizon || (!base[0].clear() && edge>base[0].ticks)) return;
+            for (int i=1;i<n;++i) if (rows[i].future==Future{edge}) return;
+            for (int j=0;j<ng;++j) if (guard[j]==edge) return;
+            if (ng<int(guard.size())) guard[ng++]=edge;
+        };
+        bool switchSeen=false;
+        for (int i=0;i<n;++i) switchSeen|=base[i].switched;
+        if (strictRhythm || t.continuousMode || switchSeen) {
+            for (int edge=1;edge<=st(40);++edge) protect(edge);
+        } else {
+            for (int edge:{1,2,3,4}) protect(edge);
+            if (p>0) {
+                int delta=std::max(2,p/4);
+                for (int d:{2,delta}) { protect(p-d); protect(p+d); }
+            }
+            for (int at:{6,8,12,16,22,28,36}) protect(st(at));
+            if (t.mixed || t.shift || !t.reliable) {
+                for (int at=5;at<=32;at+=2) protect(st(at));
+            }
+        }
+        std::array<int,5> score{};
+        // If no sampled continuation works, look for a narrow unexplored
+        // interval before the delayed coast would collide. This can recover
+        // an abrupt change even on the first beat. Do not double count it.
+        std::array<Trial,5> coastResult{};
+        bool eligible[5]{};
+        std::array<int,4> order{1,2,3,4};
+        if (prior>1 && prior<=cap) std::swap(order[0],order[prior-1]);
+        auto queuedSafe=[&](int k,int at,Trial const& safe,Trial const& coast) {
+            if (strictRhythm || t.peer>0) return false;
+            // Live append uses either the previous shift or the earliest
+            // legal slot after rapid input. Both must preserve the path.
+            for (int next:{k+1,k+at}) {
+                if (next-at>FIXED_BUFFER_TICKS || next>=horizon) return false;
+                auto pair=run(k,{next},&coast);
+                if (!pair.clear() || !preserves(safe,pair)) return false;
+                if (at==1) break;
+            }
+            return true;
+        };
+        int best=0,stop=cap;
+        for (int j=0;j<cap;++j) {
+            int k=order[j];
+            if (k>stop) continue;
+            int saved=0, remaining=possible;
+            std::array<Trial,20> outcomes{};
+            auto& coast=outcomes[0];
+            bool valid=true;
+            for (int i=0;i<n && valid;++i) {
+                Future f=rows[i].future;
+                if (!base[i].clear()) remaining-=rows[i].weight;
+                if (f.edge>0 && f.edge<=k) {
+                    // A reversal before delivery requires replanning. Do not
+                    // assume a rescue or risk a known safe rapid reversal.
+                    if (base[i].clear() && (f.again>0 || f.other>0 ||
+                        !queuedSafe(k,f.edge,base[i],coast))) valid=false;
+                    continue;
+                }
+                auto result=next(k,i,outcomes);
+                outcomes[i]=result;
+                if (result.outcome==Outcome::Unknown) {valid=false;break;}
+                if (!known(result)) return best;
+                if (!i) {
+
+                    if (!result.clear() && result.ticks<k) {
+                        ++stats.earlyDeaths;
+                        stop=std::min(stop,k-1);
+                        // A peer input could still alter that collision.
+                        if (t.peer>0 && t.peer<=result.ticks) stop=cap;
+                        else { valid=false; break; }
+                    }
+                }
+                if (base[i].clear() && !result.clear()) valid=false;
+                if ((base[i].clear() || result.clear()) && !preserves(base[i],result)) valid=false;
+                if (!base[i].clear() && result.clear()) saved+=rows[i].weight;
+                if (saved+remaining<score[best]) valid=false;
+            }
+            if (!valid || saved<score[best]) continue;
+            if (!saved) {
+                eligible[k]=!coast.clear() && coast.ticks>k;
+                coastResult[k]=coast;
+                continue;
+            }
+            for (int g=0;g<ng && valid;++g) {
+                int edge=guard[g];
+                if (g>=seen) {
+                    checked[g]=run(0,{edge},&base[0]);
+                    if (!known(checked[g])) return best;
+                    ++seen;
+                }
+                if (!checked[g].clear()) continue;
+                if (edge<=k) {
+                    valid=queuedSafe(k,edge,checked[g],coast);
+                    continue;
+                }
+                auto result=run(k,{edge},&coast);
+                if (result.outcome==Outcome::Unknown) {valid=false;break;}
+                if (!known(result)) return best;
+                valid=result.clear() && preserves(checked[g],result);
+            }
+            if (!valid) continue;
+            score[k]=saved;
+            if (!best || saved>score[best] || (saved==score[best] && k<best)) best=k;
+            if (saved==possible && !t.continuousMode && !t.dual) break;
+        }
+        bool fallback=false;
+        for (int k=1;k<=cap;++k) fallback|=eligible[k];
+        if (!best && fallback && EXTRA_PROBES>0 && !base[0].clear() &&
+            (t.continuousMode || t.mixed || t.shift || t.robot || t.rapid || switchSeen) &&
+            clickMs()<Buffer::budgetMs*.45) {
+            // Screen all guard rows just once. This search is speculative,
+            // so require an immediate miss at every tested single edge.
+            for (int i=1;i<n;++i) if (base[i].clear()) return 0;
+            for (int g=0;g<ng;++g) {
+                if (g>=seen) checked[g]=run(0,{guard[g]},&base[0]);
+                if (checked[g].outcome!=Outcome::Death) return 0;
+            }
+            for (int edge=1;edge<=std::min(base[0].ticks,st(40));++edge) {
+                bool done=false;
+                for (int i=1;i<n;++i) done|=rows[i].future==Future{edge};
+                for (int j=0;j<ng;++j) done|=guard[j]==edge;
+                if (!done && run(0,{edge},&base[0]).outcome!=Outcome::Death) return 0;
+            }
+            int pivot=std::clamp(p>0?p:st(14),1,st(40));
+            int extra=0;
+            for (int j=0;j<2*st(40);++j) {
+                int edge=pivot+((j&1)?(j+1)/2:-j/2);
+                if (edge<1 || edge>=horizon || edge>st(40)) continue;
+                bool sampled=false;
+                for (int i=1;i<n;++i) sampled|=rows[i].future==Future{edge};
+                if (sampled) continue;
+                for(int k=1;k<=cap && k<edge;++k) {
+                    if (!eligible[k] || coastResult[k].ticks<edge) continue;
+                    if (++extra>std::min(EXTRA_PROBES,32)) return 0;
+                    auto r=run(k,{edge},&coastResult[k]);
+                    if (!known(r)) return 0;
+                    if (!r.clear()) continue;
+                    auto original=run(0,{edge},&base[0]);
+                    if (original.outcome!=Outcome::Death) return 0;
+                    if (preserves(original,r)) { ++stats.extraChoices; return k; }
+                }
+            }
+        }
+        if (best && (t.dual || t.continuousMode)) {
+            // Maximize the radius of the jointly safe, equal-score window.
+            for (int k=2;k<cap;++k) if (score[k]==score[best] &&
+                score[k-1]==score[k] && score[k+1]==score[k]) return k;
+        }
+        return best;
     }
 
     void refineSequence(Forecast f, EdgeQueue& plan) {
@@ -2674,6 +3018,9 @@ namespace {
     }
 
     bool intercept(PlayLayer* layer, bool down, bool isPlayer1) {
+#if CBF_PROFILE
+        profile::Sample sample(layer->m_gameState.m_isDualMode);
+#endif
         ClickTimer timer;
         ++stats.inputs;
         buf.incomplete = false;
@@ -2727,12 +3074,11 @@ namespace {
         auto* peer = !independent && dual ? (lane ? first : second) : nullptr;
         bool flying = continuous(controlled) || continuous(peer);
         bool robot = controlled->m_isRobot || (peer && peer->m_isRobot);
-        bool mixed = peer && kindOf(peer) != kindOf(controlled);
         bool pulse = controlled->m_isBird || controlled->m_isSwing ||
                      (peer && (peer->m_isBird || peer->m_isSwing));
         auto queue = [&](int k) {
             ch.shift = k;
-            ch.queue.append(std::max(0,k-early),down);
+            ch.queue.append(std::max(0,k-early),down,early);
             ++stats.deferred;
             return true;
         };
@@ -2741,18 +3087,25 @@ namespace {
         int maxDelay = std::min(FIXED_BUFFER_TICKS, st(FIXED_BUFFER_TICKS));
         bool fast = rapid && (flying || pulse || controlled->m_isBall);
         bool wave = controlled->m_isDart || (peer && peer->m_isDart);
-        f.horizon = st(fast ? 36 : mixed || wave ? 64 : flying || pulse ? 56 : 110);
+        // Use a common endpoint for all candidates. Give staggered dual gates
+        // and robot landings room even when the current stream is rapid.
+        f.horizon=st(robot ? 120 : dual ? 92 : wave ? 72 : fast ? 56 :
+                       flying || pulse ? 72 : 110);
         f.extension = st(72);
         // When a second physical edge arrives before the first is sent, test
         // those two *actual* inputs together. Never borrow extra delay.
         if (!ch.queue.empty()) {
             EdgeQueue proposed = ch.queue;
             int offset = rapid ? 0 : ch.shift-early;
-            if (!proposed.append(offset,down)) {
-                auto oldest = ch.queue.pop();
-                ch.queue.append(offset,down);
-                ++stats.overflows;
-                if (oldest.down != ch.appliedInput) sendButton(layer,idx,oldest.down);
+            if (!proposed.append(offset,down,early)) {
+                do {
+                    auto oldest=ch.queue.pop();
+                    ++stats.overflows;
+#if CBF_TRACE
+                    geode::log::info("CBF2 A {} {} {} {} {}",attempt,tickCount-traceOrigin,oldest.id,idx,int(oldest.down));
+#endif
+                    if (oldest.down!=ch.appliedInput) sendButton(layer,idx,oldest.down);
+                } while (!ch.queue.append(offset,down,early));
                 return true;
             }
             if (proposed.count > ch.queue.count && proposed.count <= 4) {
@@ -2762,118 +3115,101 @@ namespace {
             ch.queue = proposed;
             return true;
         }
-        unsigned mode = static_cast<unsigned>(kindOf(controlled));
-        auto& observed = down ? ch.holds[mode] : ch.gaps[mode];
-        bool current=ch.rhythm.start==tickCount && (ch.rhythm.pending.route&1u)==unsigned(down);
-        int period = current && ch.rhythm.forecast>0 ? ch.rhythm.forecast : observed.cadence(tickCount);
-        if (period > 0 && st(period) < f.horizon && !controlled->m_isDashing) {
-            f.nextPhysical = st(period);
-            maxDelay = std::min(maxDelay,f.nextPhysical-1);
-            ++stats.cadenceUses;
-            if (current && ch.rhythm.forecast>0) {
-                if (ch.rhythm.familiar) ++stats.routeUses;
-                else ++stats.motifUses;
+        unsigned mode=static_cast<unsigned>(kindOf(controlled));
+        auto timing=predictTiming(ch,mode,down,f.horizon,rapid,dual,
+            dual && kindOf(first)!=kindOf(second),flying,robot,pulse);
+        if (independent) {
+            auto const& other=buf.chan[1-idx];
+            auto* partner=lane ? first : second;
+            unsigned m=static_cast<unsigned>(kindOf(partner));
+            auto est=estimate(other.realInput ? other.holds[m] : other.gaps[m],tickCount);
+            int age=tickCount-other.rhythm.start;
+            int offset=st(est.primary)-age;
+            int last=f.otherEdges.count ? f.otherEdges.entries[f.otherEdges.count-1].ticksLeft+early : 0;
+            if (other.rhythm.start>=0 && est.regular && offset>last && offset<f.horizon &&
+                !partner->m_controlsDisabled && !partner->m_isLocked) {
+                timing.peer=offset;
+                f.peerDown=!other.realInput;
             }
         }
-        int hold = -1, alternate = -1;
-        if (down && !flying && f.nextPhysical < 0) {
-            auto& history = ch.holds[static_cast<unsigned>(kindOf(controlled))];
-            hold = st(history.median(robot ? 20 : pulse ? 7 : 12));
-            alternate = hold;
-            if (robot || mixed) alternate = hold <= st(10) ? st(20) : st(6);
-        }
-        if (maxDelay < 1) return forward();
         ScopedClickWorld world(layer,first,f.horizon+f.extension);
         if (buf.incomplete) { ++stats.unsupported; return forward(); }
-        auto run = [&](int k, int duration) {
-            buf.incomplete = false;
-            auto result = simulate(f,k,duration);
-            if (result.outcome == Outcome::Timeout) ++stats.timeouts;
-            if (result.outcome == Outcome::Unknown) ++stats.unsupported;
+        auto test=[&](int k,Future future) {
+            f.nextPhysical=future.edge;
+            f.secondPhysical=future.again;
+            f.peerPhysical=future.other;
+            buf.incomplete=false;
+            auto result=simulate(f,k,-1);
+            if (result.outcome==Outcome::Timeout) ++stats.timeouts;
+            if (result.outcome==Outcome::Unknown) ++stats.unsupported;
+            if (result.outcome==Outcome::Death && result.lane>=0 && result.lane<2)
+                ++stats.excluded[result.lane][k];
             return result;
         };
-        int k = 0;
-        if (f.nextPhysical>0 || (dual && !controlled->m_isDashing && !(peer && peer->m_isDashing))) {
-            int expected = f.nextPhysical;
-            Trial original{};
-            auto testTiming=[&](int offset,int edge) {
-                f.nextPhysical=edge;
-                auto result=run(offset,-1);
-                if (!offset && edge<0) original=result;
-                return result;
-            };
-            k=uncertainTiming(maxDelay,expected,dual,flying && !fast,
-                              current && ch.rhythm.familiar,testTiming,dual && kindOf(first)!=kindOf(second));
-            // Even in a mixed ground dual, a short tap may already be safe.
-            // Check it against the same physical release for both players.
-            if (!strictRhythm && k && hold>0 && (!mixed || hold<=FIXED_BUFFER_TICKS ||
-                alternate<=FIXED_BUFFER_TICKS || hold>st(40) || alternate>st(40))) {
-                for (int edge : {hold,alternate}) {
-                    if (edge<=original.ticks) {
-                        auto base=testTiming(0,edge);
-                        if (base.outcome!=Outcome::Death) {
-                            if (!base.clear() || edge<=k) { k=0; break; }
-                            auto tap=testTiming(k,edge);
-                            if (!tap.clear() || !preserves(base,tap)) { k=0; break; }
-                        }
-                    }
-                    if (hold==alternate) break;
-                }
-            }
-        } else {
-            Trial primary{}, secondary{};
-            auto observe = [&](int offset,int duration) {
-                auto t=run(offset,duration);
-                if (!offset) {
-                    if (duration==hold) primary=t;
-                    else secondary=t;
-                }
-                return t;
-            };
-            k = chooseDelay(maxDelay,hold,alternate,flying && !fast,observe);
-            // A player may hold through a switch even without recent history.
-            // Compare each proposed hold against the corresponding immediate
-            // path. In particular a safe tap cannot be traded for a safe hold.
-            if (hold>0 && (primary.outcome==Outcome::Death || primary.clear()) &&
-                (primary.ticks>=hold || (k>0 && primary.ticks+k>=hold))) {
-                auto acceptable=[](Trial const& base,Trial const& candidate) {
-                    if (!base.clear() && base.outcome!=Outcome::Death) return false;
-                    return preserves(base,candidate) && (candidate.clear() ||
-                        (base.outcome==Outcome::Death && candidate.outcome==Outcome::Death &&
-                         candidate.ticks>=base.ticks));
-                };
-                auto sustained=run(0,-1);
-                if (sustained.clear()) {
-                    if (k && !acceptable(sustained,run(k,-1))) k=0;
-                } else if (sustained.outcome!=Outcome::Death) {
-                    k=0;
-                } else {
-                    int fallback=k;
-                    if (k) {
-                        auto held=run(k,-1);
-                        if (!acceptable(sustained,held)) fallback=0;
-                        if (!held.clear() || !fallback) k=0;
-                    }
-                    if (!k) {
-                        if (alternate!=hold && secondary.outcome==Outcome::Unknown)
-                            secondary=run(0,alternate);
-                        for (int d=1;d<=maxDelay && !clickOverTime();++d) {
-                            auto held=run(d,-1);
-                            if (!held.clear() || !preserves(sustained,held)) continue;
-                            if (!acceptable(primary,run(d,hold))) continue;
-                            if (alternate!=hold && !acceptable(secondary,run(d,alternate))) continue;
-                            k=d;
-                            break;
-                        }
-                        if (!k) k=fallback;
-                    }
-                }
-            }
-        }
+        auto const& key=ch.rhythm.pending;
+        auto& hint=delayHints[key.slot()];
+        int prior=(hint.key==key && attempt-hint.attempt<=16) ? hint.delay : 0;
+        int k=guardedSearch(maxDelay,timing,f.horizon,prior,test);
         if (!k || clickHardOverTime()) return forward();
-        observeUntil = tickCount + f.horizon + 1;
+        hint={key,attempt,k};
+        observeUntil=tickCount+f.horizon+1;
         return queue(k);
     }
+
+#if CBF_REPLAY
+    namespace lab {
+        void step(PlayLayer* layer) {
+            if (!active) return;
+            int now=frame();
+            if (!started) { cursor=0;started=true; }
+            auto* first=layer->m_player1;
+            auto* second=layer->m_gameState.m_isDualMode?layer->m_player2:nullptr;
+            if (!first) { active=false; return; }
+            state(false,now,first,second);
+            if (now>=cbfcase::stop) { stop(false);return; }
+            if (now==targetTick()) {
+                auto e=cbfcase::events[cbfcase::target];
+                if (run==0) {
+                    recordRealInput(e.down,e.channel==0,layer);
+                    auto old=buf.chan[e.channel];
+                    bool q=intercept(layer,e.down,e.channel==0);
+                    auto const& c=buf.chan[e.channel];
+                    int d=q && c.queue.count ? c.queue.entries[0].ticksLeft : 0;
+                    geode::log::info("CBF2 P {} {} {}",run,d,int(e.down));
+                    buf.chan[e.channel]=old;
+                    observeUntil=-1;
+                }
+                Forecast f;
+                f.layer=layer;
+                f.players[0]=first;
+                f.players[1]=second;
+                f.initial[0]=gameHolds(first);
+                f.initial[1]=gameHolds(second);
+                f.horizon=cbfcase::stop-now;
+                f.diagnostic=true;
+                buf.incomplete=false;
+                ScopedClickWorld world(layer,first,f.horizon);
+                Trial trial{};
+                if (!buf.incomplete) trial=simulate(f,0,-1);
+                geode::log::info("CBF2 T {} {} {} {}",run,int(trial.outcome),trial.ticks,trial.lane);
+            }
+            while (cursor<cbfcase::size && due(cursor)==now) {
+                auto e=cbfcase::events[cursor++];
+                auto& ch=buf.chan[e.channel];
+                if (now<targetTick() && run==0) {
+                    recordRealInput(e.down,e.channel==0,layer);
+                    auto* p=controlledPlayer(layer,e.channel==0);
+                    int gap=st(p && p->m_isShip?6:18);
+                    ch.rapid=ch.sinceInput<gap?std::min(SPAM_STREAK,ch.rapid+1):0;
+                    ch.sinceInput=0;
+                }
+                ch.realInput=e.down;
+                sendButton(layer,e.channel,e.down);
+                geode::log::info("CBF2 A {} {} {} {} {}",run,now,cursor-1,e.channel,int(e.down));
+            }
+        }
+    }
+#endif
 
     void deliverChannel(PlayLayer* layer, int chIdx) {
         auto& ch = buf.chan[chIdx];
@@ -2890,7 +3226,13 @@ namespace {
             return;
         }
         bool down = false;
+#if CBF_TRACE
+        auto id=ch.queue.entries[0].id;
+#endif
         if (ch.queue.advance(down)) {
+#if CBF_TRACE
+            geode::log::info("CBF2 A {} {} {} {} {}",attempt,tickCount-traceOrigin-1,id,chIdx,int(down));
+#endif
             if (ch.queue.empty()) ch.shift = 0;
             if (down != ch.appliedInput) sendButton(layer, chIdx, down);
         }
@@ -2984,6 +3326,7 @@ class $modify(BufPlayLayer, PlayLayer) {
 
     void destroyPlayer(PlayerObject* player, GameObject* object) {
         if (buf.simulating && isGhost(player)) {
+            if (!buf.ghostDied) buf.deathLane=player==buf.ghost2 ? 1 : 0;
             buf.ghostDied = true;
             return;
         }
@@ -2993,6 +3336,12 @@ class $modify(BufPlayLayer, PlayLayer) {
             return;
         }
         if (buf.owner != this) return;
+#if CBF_REPLAY
+        lab::stop(true);
+#endif
+#if CBF_TRACE
+        traceEnd();
+#endif
         closeObservation(true);
         if (buf.chan[0].appliedInput) sendButton(this, 0, false);
         if (buf.chan[1].appliedInput) sendButton(this, 1, false);
@@ -3015,17 +3364,27 @@ class $modify(BufPlayLayer, PlayLayer) {
         buf.owner = this;
         stats = {};
         landmarks.fill(Landmark{});
+        delayHints.fill(DelayHint{});
         attempt=1;
         tickCount = 0;
         observeUntil = -1;
         for (auto& c : buf.chan) { c.holds = {}; c.gaps = {}; }
         syncHeld(this);
         ensureLevelIndexed(this);
+#if CBF_TRACE
+        traceBegin(this);
+#endif
+#if CBF_REPLAY
+        lab::start(this,true);
+#endif
         return true;
     }
 
     void onQuit() {
         if (buf.owner == this) {
+#if CBF_TRACE
+            traceEnd();
+#endif
             closeObservation();
 #if CBF_REPORT
             geode::log::info("CBF decisions {} delayed {} survived-window {} died-in-window {} interrupted {} schedule-corrections {} cadence {} timeouts {} unsupported {}",
@@ -3033,6 +3392,11 @@ class $modify(BufPlayLayer, PlayLayer) {
                 stats.replans,stats.cadenceUses,stats.timeouts,stats.unsupported);
             geode::log::info("CBF route forecasts {} phrase forecasts {} alternate choices {} trials {} steps {} overflows {}",
                 stats.routeUses,stats.motifUses,stats.extraChoices,stats.trials,stats.steps,stats.overflows);
+            geode::log::info("CBF timing changes {} reused deaths {} work caps {}",stats.changes,stats.reused,stats.workLimit);
+            for (int lane=0;lane<2;++lane) {
+                auto const& x=stats.excluded[lane];
+                geode::log::info("CBF first fatal lane {} trials by delay 0..4 [{}, {}, {}, {}, {}]",lane+1,x[0],x[1],x[2],x[3],x[4]);
+            }
 #endif
             dropGhosts();
         }
@@ -3044,6 +3408,9 @@ class $modify(BufPlayLayer, PlayLayer) {
             PlayLayer::resetLevel();
             return;
         }
+#if CBF_TRACE
+        traceEnd();
+#endif
         if (buf.chan[0].appliedInput && !buf.chan[0].realInput) sendButton(this, 0, false);
         if (buf.chan[1].appliedInput && !buf.chan[1].realInput) sendButton(this, 1, false);
         buf.tickLength = TICK;
@@ -3054,6 +3421,7 @@ class $modify(BufPlayLayer, PlayLayer) {
         closeObservation();
         if (++attempt==0) { landmarks.fill(Landmark{}); attempt=1; }
         for (auto& c : buf.chan) {
+            c.context=0;
             c.rhythm={};
             c.holds={};
             c.gaps={};
@@ -3085,7 +3453,15 @@ class $modify(BufPlayLayer, PlayLayer) {
         buf.resetting = true;
         PlayLayer::resetLevel();
         buf.resetting = false;
-        if (buf.owner == this) syncHeld(this);
+        if (buf.owner == this) {
+            syncHeld(this);
+#if CBF_TRACE
+            traceBegin(this);
+#endif
+#if CBF_REPLAY
+            lab::start(this,false);
+#endif
+        }
     }
 
     void playEndAnimationToPos(CCPoint position) {
@@ -3239,6 +3615,9 @@ class $modify(BufPlayerObject, PlayerObject) {
         bool isP2 = (this == layer->m_player2);
 
         if (isP1 && dt > 0.f && !buf.resetting) {
+#if CBF_REPLAY
+            lab::step(layer);
+#endif
             ++tickCount;
             if (observeUntil >= 0 && tickCount >= observeUntil) closeObservation();
             deliverPending(layer);
@@ -3369,7 +3748,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
                 return false;
             }
             auto& snap = snapshotObject(object);
-            if (buf.simTick <= 1 && !object->m_isMultiActivate) {
+            if (!object->m_isMultiActivate) {
                 bool realAlreadyTriggered = (player == buf.ghost1)
                     ? (buf.g1IsRealP2 ? snap.byP2 : snap.byP1)
                     : snap.byP2;
@@ -3515,9 +3894,33 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
         if (button == 1 && !buf.resetting && !buf.injecting && buf.owner && buf.owner == static_cast<GJBaseGameLayer*>(this) &&
             GameManager::get()->m_playLayer == buf.owner && !buf.owner->m_isPlatformer) {
             auto& ch = buf.chan[isPlayer1 ? 0 : 1];
+#if CBF_REPLAY
+            if (lab::active) {
+                geode::log::info("CBF2 X {} external",lab::run);
+                lab::active=false;
+            }
+#endif
             if (ch.realInput == down && !ch.queue.empty()) return;
+#if CBF_TRACE
+            bool physical=!traceClosed && ch.realInput!=down;
+            if (physical) geode::log::info("CBF2 I {} {} {} {} {} {}",attempt,tickCount-traceOrigin,
+                ++eventId,int(!isPlayer1),int(down),int(buf.updatingPlayer>=0));
+#endif
             if (ch.realInput != down) recordRealInput(down, isPlayer1, buf.owner);
             bool held = intercept(buf.owner, down, isPlayer1);
+#if CBF_TRACE
+            if (physical) {
+                int index=int(!isPlayer1);
+                if (held && ch.queue.count) {
+                    ch.queue.entries[ch.queue.count-1].id=eventId;
+                    for (int i=0;i<ch.queue.count;++i) {
+                        auto const& e=ch.queue.entries[i];
+                        geode::log::info("CBF2 Q {} {} {} {} {} {}",attempt,tickCount-traceOrigin,e.id,index,
+                            int(e.down),tickCount-traceOrigin+e.ticksLeft);
+                    }
+                } else geode::log::info("CBF2 A {} {} {} {} {}",attempt,tickCount-traceOrigin,eventId,index,int(down));
+            }
+#endif
             if (held) return;
         }
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
