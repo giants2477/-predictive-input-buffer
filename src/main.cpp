@@ -800,7 +800,7 @@ namespace {
         if (refresh) {
             watchRefresh = tickCount + 12;
             watchedPlayers = n;
-            auto near = [&](GameObject* obj, double pad) {
+            auto isInWatchZone = [&](GameObject* obj, double pad) {
                 if (!obj || obj->m_isDisabled) return false;
                 for (int i = 0; i < n; ++i) {
                     auto& z = zones[i];
@@ -809,9 +809,9 @@ namespace {
                 }
                 return false;
             };
-            std::erase_if(watched, [&](auto const& w) { return !near(w.object, 64.); });
+            std::erase_if(watched, [&](auto const& w) { return !isInWatchZone(w.object, 64.); });
             auto track = [&](GameObject* obj) {
-                if (!near(obj, 0.)) return;
+                if (!isInWatchZone(obj, 0.)) return;
                 for (auto const& w : watched) if (w.object == obj) return;
                 watched.push_back({obj, obj->m_positionX, obj->m_positionY, 0.,0.,0.,0.,obj->getRotationX(),0.,-200});
             };
