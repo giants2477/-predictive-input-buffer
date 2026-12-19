@@ -1,7 +1,22 @@
-// Click Before Frames — Ultra-Low-Overhead 4-Tick Master Edition
-// Zero in-game visual/audio footprint. Zero disk I/O. Near-zero per-click heap allocations.
-// Locked to 4 Ticks (1.0 Frame @ 60Hz) | 0.65 ms soft cap, 1.0 ms hard cap | GD 2.2091 (Geode v6.0.0)
-
+// Click Before Frames | Guard | GD 2.2091 / Geode 6 | C++20
+// Use as the only implementation. Platformer is bypassed.
+// Set CBF_REPORT to 1 for one summary in the Geode log on level exit.
+// A survived forecast is not proof that the original click would have killed.
+// Set CBF_STRICT_RHYTHM to 1 to check every opposite input time up to
+// 40 nominal steps for dual and cadence predictions. This can veto saves.
+// CBF_EXTRA_PROBES controls the fallback search, independent of this guard.
+#ifndef CBF_STRICT_RHYTHM
+#define CBF_STRICT_RHYTHM 0
+#endif
+#ifndef CBF_REPORT
+#define CBF_REPORT 0
+#endif
+// Delay is counted in P1 updates. Zero means forwarding the physical edge now.
+// Ghost forecasts share the live collision API. Modelled triggers are a subset.
+// Optional counts are in the anonymous namespace for debugger inspection.
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EffectGameObject.hpp>
 #include <Geode/modify/GJBaseGameLayer.hpp>
@@ -12,22 +27,16 @@
 #include <Geode/modify/PlayerObject.hpp>
 #include <Geode/modify/RingObject.hpp>
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <Windows.h>
-#pragma comment(lib, "user32.lib")
-#pragma comment(lib, "gdi32.lib")
-
+#include <utility>
 #include <algorithm>
+#include <functional>
+#include <cstddef>
 #include <array>
-#include <atomic>
+
 #include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <deque>
 #include <string>
-#include <thread>
 #include <vector>
 
 using namespace geode::prelude;
@@ -36,12 +45,19 @@ namespace {
     constexpr int HOOK_PRIORITY = -1000000;
     constexpr float TICK = 0.25f;
     constexpr int FIXED_BUFFER_TICKS = 4;
-    constexpr int SPIDER_LAND = 10;
+
     constexpr int SPAM_STREAK = 3;
-    constexpr int MAX_RESUMES = 1;
+    // Advanced search is optional. This bounds candidate forecasts only.
+    // Safety comparisons and the cooperative clock still apply independently.
+#ifndef CBF_EXTRA_PROBES
+#define CBF_EXTRA_PROBES 56
+#endif
+    constexpr bool strictRhythm=CBF_STRICT_RHYTHM != 0;
+    constexpr int EXTRA_PROBES = std::clamp(int(CBF_EXTRA_PROBES),0,96);
 
     constexpr uint64_t typeBit(GameObjectType type) {
-        return 1ull << static_cast<int>(type);
+        auto index = static_cast<unsigned>(type);
+        return index < 64 ? (1ull << index) : 0;
     }
 
     constexpr uint64_t COLLIDING_TYPES =
@@ -97,13 +113,49 @@ namespace {
                id == 3006 || id == 3007 || id == 3008 || id == 3016 || id == 3032;
     }
 
+    // Offset zero means the next P1 update. Four means four intervening steps.
     struct QueuedInput {
-        int ticksLeft = 0;
-        bool down = false;
-        bool resume = false;
-        int from = 1;
+        int ticksLeft;
+        bool down;
         int elapsed = 0;
-        int resumes = 0;
+    };
+
+    struct EdgeQueue {
+        std::array<QueuedInput, FIXED_BUFFER_TICKS + 1> entries{};
+        int count = 0;
+        bool empty() const { return count == 0; }
+        void clear() { count = 0; }
+        QueuedInput pop() {
+            auto first = entries[0];
+            --count;
+            for (int i = 0; i < count; ++i) entries[i] = entries[i + 1];
+            return first;
+        }
+        // Preserve order. Move earlier edges forward only when space runs out.
+        // If all slots are occupied the caller must emit the oldest edge now.
+        bool append(int delay, bool down) {
+            if (count && entries[count - 1].down == down) return true;
+            if (count == static_cast<int>(entries.size())) return false;
+            delay = std::clamp(delay, 0, FIXED_BUFFER_TICKS);
+            if (count) delay = std::min(FIXED_BUFFER_TICKS,
+                std::max(delay, entries[count - 1].ticksLeft + 1));
+            entries[count++] = {delay, down};
+            for (int i = count - 2; i >= 0; --i) {
+                int limit = entries[i + 1].ticksLeft - 1;
+                if (entries[i].ticksLeft <= limit) break;
+                entries[i].ticksLeft = limit;
+            }
+            return true;
+        }
+        bool advance(bool& down) {
+            bool due = count && entries[0].ticksLeft == 0;
+            if (due) down = pop().down;
+            for (int i = 0; i < count; ++i) {
+                --entries[i].ticksLeft;
+                ++entries[i].elapsed;
+            }
+            return due;
+        }
     };
 
     struct ObjSnapshot {
@@ -116,40 +168,186 @@ namespace {
         bool animated = false;
     };
 
-    struct NodeMark {
-        CCNode* node = nullptr;
-        unsigned count = 0;
+    // Separate the observed hold lengths by input route and mode. Store them
+    // in nominal 240 Hz units so changes to the simulation rate do not mix units.
+    enum class InputKind : unsigned { Cube, Ball, Robot, Spider, Ufo, Swing, Ship, Wave, Count };
+
+    struct HoldStats {
+        std::array<int, 12> history{};
+        int count = 0, head = 0;
+        void add(int ticks) {
+            history[head] = std::clamp(ticks, 1, 240);
+            head = (head + 1) % static_cast<int>(history.size());
+            count = std::min(count + 1, static_cast<int>(history.size()));
+        }
+        // Use only the most recent same-mode intervals. A single outlier
+        // cannot supply an opposite edge. Expire old samples by physics time.
+        int last = -1;
+        int cadence(int tick) const {
+            if (last < 0 || tick < last || tick - last > 480 || count < 4) return -1;
+            int n = std::min(count,6);
+            std::array<int,6> a{};
+            for (int i=0; i<n; ++i)
+                a[i] = history[(head+static_cast<int>(history.size())-1-i)%history.size()];
+            for (int i=1;i<n;++i) {
+                int v=a[i], j=i;
+                while (j>0 && a[j-1]>v) { a[j]=a[j-1]; --j; }
+                a[j]=v;
+            }
+            int mid = a[n/2], support = 0;
+            if (mid < 2 || mid > 60) return -1;
+            for (int i=0;i<n;++i) support += std::abs(a[i]-mid) <= std::max(1,mid/8);
+            return support >= n-1 ? mid : -1;
+        }
+        int median(int fallback) const {
+            if (count < 3) return fallback;
+            auto tmp = history;
+            std::nth_element(tmp.begin(), tmp.begin() + count/2, tmp.begin() + count);
+            return tmp[count/2];
+        }
     };
 
-    enum class InputKind { Tap, Wave, Robot, Other };
+    struct Counters {
+        uint64_t inputs = 0, deferred = 0, overflows = 0, trials = 0;
+        uint64_t timeouts = 0, unsupported = 0, earlyDeaths = 0, steps = 0;
+        uint64_t routeUses=0, motifUses=0, extraChoices=0;
+        uint64_t replans = 0, cadenceUses = 0, survived = 0, died = 0, interrupted = 0;
+    } stats;
+
+    // Only observations of real button edges can train these estimates.
+    // A level owns a small, fixed-size history. A bucket collision discards
+    // evidence rather than sharing it between different routes.
+    struct Route {
+        int x[2]{}, y[2]{};
+        unsigned flags[2]{}, route=0;
+        bool operator==(Route const&) const = default;
+        unsigned slot() const {
+            unsigned h=route;
+            for (int i=0;i<2;++i) {
+                h=(h*16777619u)^static_cast<unsigned>(x[i]);
+                h=(h*16777619u)^static_cast<unsigned>(y[i]);
+                h=(h*16777619u)^flags[i];
+            }
+            return (h^(h>>16)) & 1023u;
+        }
+    };
+    struct Landmark {
+        Route key{};
+        unsigned attempt=0;
+        int period=0, support=0;
+        void learn(Route const& r, unsigned run, int duration) {
+            if (attempt==run && key==r) {
+                // A loop or several edges in one cell can be ambiguous.
+                support=0;
+                return;
+            }
+            bool agree=key==r && run-attempt<=32 && period==duration;
+            support=agree ? std::min(8,support+1) : 1;
+            key=r;
+            attempt=run;
+            period=duration;
+        }
+        int predict(Route const& r, unsigned run) const {
+            if (attempt==run || run-attempt>32 || support<3 || !(key==r)) return -1;
+            return period>=2 && period<=60 ? period : -1;
+        }
+    };
+    std::array<Landmark,1024> landmarks{};
+    unsigned attempt=1;
+
+    struct Rhythm {
+        struct Note { unsigned shape=0; int duration=0; };
+        std::array<Note,32> notes{};
+        int count=0, start=-1, forecast=-1;
+        Route pending{};
+        unsigned shape=0;
+        bool familiar=false;
+        // Find repeated four-interval phrases. Require two non-overlapping
+        // examples and reject conflicting next intervals, including outliers.
+        int motif(unsigned current) const {
+            constexpr int length=4;
+            if (count<3*length+2) return -1;
+            int prediction=-1, matches=0, boundary=count-length;
+            for (int i=count-length-1;i>=length;--i) {
+                if (notes[i].shape!=current) continue;
+                bool same=true;
+                for (int j=1;j<=length;++j) {
+                    auto a=notes[i-j], b=notes[count-j];
+                    if (a.shape!=b.shape || std::abs(a.duration-b.duration)>1) { same=false; break; }
+                }
+                if (!same) continue;
+                int d=notes[i].duration;
+                if (d<2 || d>60 || (prediction>0 && std::abs(d-prediction)>1)) return -1;
+                if (prediction<0) prediction=d;
+                if (i<boundary) { ++matches; boundary=i-length; }
+            }
+            return matches>=2 ? prediction : -1;
+        }
+        void observe(Route const& r, unsigned current, int tick, float scale) {
+            if (start>=0) {
+                int elapsed=tick-start;
+                int duration=elapsed>480 ? 241 : static_cast<int>(std::lround(elapsed/scale));
+                landmarks[pending.slot()].learn(pending,attempt,duration);
+                if (duration>=1 && duration<=120) {
+                    if (count==static_cast<int>(notes.size())) {
+                        std::move(notes.begin()+1,notes.end(),notes.begin());
+                        --count;
+                    }
+                    notes[count++]={shape,duration};
+                } else count=0;
+            }
+            pending=r;
+            shape=current;
+            start=tick;
+            forecast=landmarks[r.slot()].predict(r,attempt);
+            familiar=forecast>0;
+            if (!familiar) forecast=motif(current);
+        }
+    };
 
     struct ChannelState {
-        std::deque<QueuedInput> queue;
+        Rhythm rhythm;
+        EdgeQueue queue;
         int shift = 0;
-        int releaseShift = 0;
-        int holdTicksAfterPress = 0;
+        int gapTick = -1;
+        InputKind gapKind = InputKind::Cube;
         bool realInput = false;
         bool appliedInput = false;
         int sinceInput = 999;
         int rapid = 0;
         int pressTick = -1;
-        InputKind pressKind = InputKind::Other;
+        InputKind pressKind = InputKind::Cube;
+        std::array<HoldStats, static_cast<unsigned>(InputKind::Count)> holds{}, gaps{};
 
         void resetPending() {
             queue.clear();
             shift = 0;
-            releaseShift = 0;
-            holdTicksAfterPress = 0;
+
         }
 
         void fullReset() {
+            rhythm={};
             resetPending();
             realInput = false;
             appliedInput = false;
             sinceInput = 999;
             rapid = 0;
-            pressTick = -1;
-            pressKind = InputKind::Other;
+            pressTick = gapTick = -1;
+            pressKind = InputKind::Cube;
+        }
+    };
+
+    struct RingPath {
+        std::array<GameObject*,8> objects{};
+        int count = 0;
+        bool append(GameObject* o) {
+            if (count == static_cast<int>(objects.size())) return false;
+            objects[count++] = o;
+            return true;
+        }
+        bool startsWith(RingPath const& earlier) const {
+            return count >= earlier.count && std::equal(earlier.objects.begin(),
+                earlier.objects.begin()+earlier.count,objects.begin());
         }
     };
 
@@ -165,84 +363,45 @@ namespace {
         bool ghostDied = false;
         bool ghostHitPortal = false;
         bool ghostSwitched = false;
-        bool lastRunSwitched = false;
-        bool lastSimTimedOut = false;
+        int transition = -1;
         bool simSecond = false;
         bool ghostNeedsModeRestore1 = false;
         bool ghostNeedsModeRestore2 = false;
         bool ghostNeedsScaleRestore1 = false;
         bool ghostNeedsScaleRestore2 = false;
-        bool haveStartRects = false;
-        bool g1IsRealP2 = false;
 
-        static constexpr int ticksAll = FIXED_BUFFER_TICKS;
-        static constexpr int ticksWave = FIXED_BUFFER_TICKS;
+        bool g1IsRealP2 = false;
 
         ChannelState chan[2];
         float tickLength = TICK;
 
-        // Strict sub-millisecond frame budget
+        // Cooperative per-click time checks
         static constexpr double budgetMs = 0.65;
         static constexpr double hardBudgetMs = 1.00;
-        static constexpr int groundHorizon = 110;
-        static constexpr int waveHorizon = 60;
-        static constexpr bool assumeOrbs = true;
-        static constexpr bool tryBothOrbs = true;
-        static constexpr bool orbTiming = true;
-        static constexpr bool orbAlign = true;
-        static constexpr int orbWindow = 20;
-        static constexpr int spamGap = 18;
-        static constexpr int shipSpamGap = 6;
-        static constexpr int lateCrash = 90;
-        static constexpr bool portalPredict = true;
         static constexpr bool predictMovers = true;
         static constexpr bool predictTriggers = true;
-        static constexpr bool waveMargin = true;
-        static constexpr bool nextClick = true;
-        static constexpr bool noHitch = true;
-        static constexpr bool ignoreTouching = true;
+        static constexpr bool portalPredict = true;
         static constexpr bool cbfSync = true;
-        static constexpr bool spiderSmart = true;
-        static constexpr bool ufoSmart = true;
-        static constexpr bool ballSmart = true;
-        static constexpr bool swingSmart = true;
-        static constexpr bool robotSmart = true;
-
-        // Transient simulation state
         bool held1 = false, held2 = false;
-        bool auto1 = false, auto2 = false;
-        int autoAt1 = -1, autoAt2 = -1;
-        int autoHold1 = 0, autoHold2 = 0;
-        int orbClickDelay = 0;
-        bool orbClick = true;
-        bool touchedOrb = false;
-        bool orbAfterFirst = false;
-        bool laterOrbTouched = false;
-        bool skipPress = false;
-        bool haveRealRect = false;
         CCRect realRect1, realRect2;
-        float ghostShiftX = 0.f;
+        GameObject* orb[2]{};
+        RingPath paths[2]{};
+        bool redirected = false;
+
+        int updatingPlayer = -1;
+        bool resetting = false;
         float firstStep = 1.f;
-        bool inRealUpdate = false;
+
         float tickStartCoord[2] = { 0.f, 0.f };
         float tickDeltaCoord[2] = { 0.f, 0.f };
-        int retapAt = -1;
         int simTick = 0;
-        int currentDelay = 0;
-        int firstOrbTick = -1;
-        int lastOrbTick = -1;
-        int orbUsedTick = -1;
-        bool captureBase = false;
-        bool baseTouchedDown = false;
-
         std::vector<ObjSnapshot> snapshots;
         std::vector<std::pair<GameObject*, uint8_t>> simUsed;
         std::vector<std::pair<GameObject*, uint8_t>> orbsUsed;
-        std::vector<GameObject*> simDisabled;
         std::vector<GameObject*> simEnabled;
-        std::vector<GameObject*> harmless;
-        NodeMark levelMarks[3] = {};
-        int levelMarkCount = 0;
+        std::vector<GameObject*> ignored[2];
+        std::vector<GameObject*> repeatable[2];
+        bool incomplete = false;
     } buf;
 
     template <typename T>
@@ -250,87 +409,23 @@ namespace {
         return std::find(v.begin(), v.end(), item) != v.end();
     }
 
-    // -------------------------------------------------------------------------
-    // External Win32 Status Window (Zero Gameplay Message Traffic)
-    // -------------------------------------------------------------------------
-    HFONT g_hFontTitle = nullptr;
-    HFONT g_hFontBody = nullptr;
-
-    LRESULT CALLBACK ExtWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-        switch (msg) {
-            case WM_CREATE: {
-                g_hFontTitle = CreateFontA(18, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
-                g_hFontBody = CreateFontA(15, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
-                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_SWISS, "Segoe UI");
-
-                HWND title = CreateWindowExA(0, "STATIC", "Click Before Frames",
-                    WS_CHILD | WS_VISIBLE, 16, 14, 240, 22, hwnd, nullptr, nullptr, nullptr);
-                SendMessageA(title, WM_SETFONT, (WPARAM)g_hFontTitle, TRUE);
-
-                HWND info = CreateWindowExA(0, "STATIC",
-                    "Mode: 4 Ticks Only (Locked)\nWindow: 1.0 Frame @ 60Hz\nBudget: 0.65 ms soft / 1.0 ms hard",
-                    WS_CHILD | WS_VISIBLE, 16, 44, 250, 58, hwnd, nullptr, nullptr, nullptr);
-                SendMessageA(info, WM_SETFONT, (WPARAM)g_hFontBody, TRUE);
-                return 0;
-            }
-            case WM_CLOSE:
-                ShowWindow(hwnd, SW_MINIMIZE);
-                return 0;
-            case WM_DESTROY:
-                if (g_hFontTitle) { DeleteObject(g_hFontTitle); g_hFontTitle = nullptr; }
-                if (g_hFontBody) { DeleteObject(g_hFontBody); g_hFontBody = nullptr; }
-                PostQuitMessage(0);
-                return 0;
-            default:
-                return DefWindowProcA(hwnd, msg, wParam, lParam);
-        }
-    }
-
-    void spawnExternalWindow() {
-        std::thread([]() {
-            HINSTANCE hInst = GetModuleHandleA(nullptr);
-            WNDCLASSEXA wc = {};
-            wc.cbSize = sizeof(WNDCLASSEXA);
-            wc.lpfnWndProc = ExtWndProc;
-            wc.hInstance = hInst;
-            wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-            wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-            wc.lpszClassName = "CBFExternal4TickWnd";
-            RegisterClassExA(&wc);
-
-            DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-            RECT rc = { 0, 0, 276, 114 };
-            AdjustWindowRect(&rc, style, FALSE);
-
-            HWND hwnd = CreateWindowExA(
-                0, wc.lpszClassName, "Click Before Frames (4 Ticks)", style,
-                CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top,
-                nullptr, nullptr, hInst, nullptr
-            );
-
-            if (hwnd) {
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-                UpdateWindow(hwnd);
-
-                MSG msg;
-                while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
-                    TranslateMessage(&msg);
-                    DispatchMessageA(&msg);
-                }
-            }
-        }).detach();
-    }
-
-    // -------------------------------------------------------------------------
     // Timing, Rate Scaling & Basic Ghost Helpers
     // -------------------------------------------------------------------------
     std::chrono::steady_clock::time_point clickStart;
-    std::chrono::steady_clock::time_point lastResumeTime {};
+
     int clickTimerDepth = 0;
     int tickCount = 0;
+
+    // A new real edge censors the preceding observation. Never claim it as
+    // a save: the undelayed path was simulated, not played in a second world.
+    int observeUntil = -1;
+    void closeObservation(bool died = false) {
+        if (observeUntil < 0) return;
+        if (died) ++stats.died;
+        else if (tickCount >= observeUntil) ++stats.survived;
+        else ++stats.interrupted;
+        observeUntil = -1;
+    }
 
     struct ClickTimer {
         ClickTimer() {
@@ -355,10 +450,6 @@ namespace {
 
     inline bool clickHardOverTime() {
         return clickMs() >= Buffer::hardBudgetMs;
-    }
-
-    inline double searchBudget() {
-        return clickTimerDepth > 0 ? std::max(0.0, Buffer::budgetMs - clickMs()) : Buffer::budgetMs;
     }
 
     float stepScale() {
@@ -412,7 +503,7 @@ namespace {
     }
 
     // -------------------------------------------------------------------------
-    // L1-Cache Contiguous Mover Radar & Exact Eased Trigger Engine
+    // Nearby movers and a bounded subset of the trigger timeline
     // -------------------------------------------------------------------------
     struct IndexedCollider {
         GameObject* object = nullptr;
@@ -440,12 +531,13 @@ namespace {
         double curDx = 0.0, curDy = 0.0;
         double stepVx = 0.0, stepVy = 0.0;
         double syncRadius = 220.0;
+        CCPoint node{};
         bool suppressPos = false;
         bool suppressRot = false;
         bool dirty = false;
     };
 
-    enum class TriggerKind : uint8_t { Move, Rotate, Toggle, Spawn, Stop };
+    enum class TriggerKind : uint8_t { Move, Rotate, Toggle, Spawn, Stop, Unknown };
 
     struct LevelTrigger {
         EffectGameObject* trigger = nullptr;
@@ -491,7 +583,10 @@ namespace {
         CCArray* group = nullptr;
 
         bool stepActive = false;
-        bool stepActiveLock = false;
+        double lockedX = 0.0, lockedY = 0.0;
+        bool started = false;
+        EffectGameObject* source = nullptr;
+        bool spawned = false;
         double stepF = 0.0;
         double stepAngle = 0.0;
         double stepCos = 1.0, stepSin = 0.0;
@@ -506,7 +601,7 @@ namespace {
         bool mover = false;
         bool activeFiredMove = false;
         bool activeFiredRotate = false;
-        bool placed = false;
+        bool placed = false, synced = false;
         bool rotated = false;
         uint8_t moveCount = 0;
         uint8_t moves[12] = {};
@@ -519,9 +614,9 @@ namespace {
         int at = 0;
     };
 
-    constexpr size_t ACTIVE_WATCH_CAP = 96;
-    constexpr int SCRIPTED_TRIGGER_LIMIT = 48;
-    constexpr int SCRIPTED_OBJECT_LIMIT = 128;
+    constexpr size_t ACTIVE_WATCH_CAP = 160;
+    constexpr int SCRIPTED_TRIGGER_LIMIT = 96;
+    constexpr int SCRIPTED_OBJECT_LIMIT = 256;
 
     std::vector<WatchedEntry> watched;
     std::vector<Mover> movers;
@@ -539,6 +634,10 @@ namespace {
     int clickWorldDepth = 0;
     int lastPruneTick = -1;
     size_t dynScanCursor = 0;
+    int watchRefresh = -1;
+    double lastWatchX[2]{}, lastWatchY[2]{};
+    int watchedPlayers = 0;
+    int overflowUntil = -1;
 
     void forgetLevelIndex() {
         watched.clear();
@@ -556,6 +655,9 @@ namespace {
         clickWorldDepth = 0;
         lastPruneTick = -1;
         dynScanCursor = 0;
+        watchRefresh = -1;
+        watchedPlayers = 0;
+        overflowUntil = -1;
     }
 
     void pruneExpiredTriggers() {
@@ -584,8 +686,8 @@ namespace {
     }
 
     bool plainSpawn(EffectGameObject* t) {
-        auto* s = static_cast<SpawnTriggerGameObject*>(t);
-        return t->m_targetGroupID > 0 && s->m_delayRange <= 0.f && s->m_remapObjects.empty() && !t->m_spawnOrdered;
+        auto* s = typeinfo_cast<SpawnTriggerGameObject*>(t);
+        return s && t->m_targetGroupID > 0 && s->m_delayRange <= 0.f && s->m_remapObjects.empty() && !t->m_spawnOrdered;
     }
 
     int spawnSteps(EffectGameObject* t, float tickLength) {
@@ -604,8 +706,11 @@ namespace {
         levelTriggers.clear();
         watched.clear();
         dynScanCursor = 0;
+        watchRefresh = -1;
+        watchedPlayers = 0;
+        overflowUntil = -1;
 
-        constexpr uint64_t trackMask = COLLIDING_TYPES | INTERACT_TYPES;
+        constexpr uint64_t trackMask = COLLIDING_TYPES | INTERACT_TYPES | STOP_TYPES | SIZE_TYPES;
         levelColliders.reserve(std::min<unsigned>(count / 2 + 64, 16384));
         std::vector<int> moveGroups;
 
@@ -613,13 +718,15 @@ namespace {
             if (!object) continue;
             int id = object->m_objectID;
             if (isMoverTriggerID(id)) {
-                auto* t = static_cast<EffectGameObject*>(object);
+                auto* t = typeinfo_cast<EffectGameObject*>(object);
+                if (!t) continue;
                 if (t->m_targetGroupID > 0) {
                     moveGroups.push_back(t->m_targetGroupID);
                 }
             }
             if (id == 901 || id == 1346 || id == 1049 || id == 1268 || id == 1616) {
-                auto* t = static_cast<EffectGameObject*>(object);
+                auto* t = typeinfo_cast<EffectGameObject*>(object);
+                if (!t) continue;
                 if (!t->m_isSpawnTriggered) {
                     bool touch = t->m_isTouchTriggered;
                     CCRect tr = touch ? t->getObjectRect() : CCRect {};
@@ -631,18 +738,20 @@ namespace {
                         levelTriggers.push_back({ t, t->m_positionX, TriggerKind::Spawn, touch, tr });
                     } else if ((id == 901 || id == 1346) && plainTrigger(t, id == 1346)) {
                         levelTriggers.push_back({ t, t->m_positionX, id == 1346 ? TriggerKind::Rotate : TriggerKind::Move, touch, tr });
+                    } else if (t->m_targetGroupID > 0) {
+                        levelTriggers.push_back({t, t->m_positionX, TriggerKind::Unknown, touch, tr});
                     }
                 }
             }
             if (!object->m_isDecoration && object->m_objectType != GameObjectType::Decoration) {
                 auto type = static_cast<unsigned>(object->m_objectType);
                 uint64_t bit = type < 64 ? (1ull << type) : 0;
-                if (trackMask & bit) {
+                if ((trackMask & bit) || speedPortalValue(id) > 0.f) {
                     levelColliders.push_back({ object, object->m_positionX });
                 }
             }
         }
-        std::sort(levelTriggers.begin(), levelTriggers.end(), [](auto const& a, auto const& b) { return a.x < b.x; });
+        std::stable_sort(levelTriggers.begin(), levelTriggers.end(), [](auto const& a, auto const& b) { return a.x < b.x; });
         std::sort(levelColliders.begin(), levelColliders.end(), [](IndexedCollider const& a, IndexedCollider const& b) {
             return a.startX < b.startX;
         });
@@ -655,13 +764,13 @@ namespace {
                 if (!object || object->m_isDecoration || object->m_objectType == GameObjectType::Decoration) continue;
                 auto type = static_cast<unsigned>(object->m_objectType);
                 uint64_t bit = type < 64 ? (1ull << type) : 0;
-                if (!(trackMask & bit)) continue;
-                if (dynamicColliders.size() >= 4096) break;
+                if (!(trackMask & bit) && speedPortalValue(object->m_objectID) <= 0.f) continue;
+
                 dynamicColliders.push_back({ object, object->m_positionX });
             }
         }
         std::sort(dynamicColliders.begin(), dynamicColliders.end(), [](IndexedCollider const& a, IndexedCollider const& b) {
-            return a.object < b.object;
+            return std::less<GameObject*>{}(a.object, b.object);
         });
         dynamicColliders.erase(std::unique(dynamicColliders.begin(), dynamicColliders.end(),
             [](IndexedCollider const& a, IndexedCollider const& b) { return a.object == b.object; }), dynamicColliders.end());
@@ -676,58 +785,56 @@ namespace {
         ensureLevelIndexed(layer);
         if (levelColliders.empty()) return;
 
-        double px = layer->m_player1->getPosition().x;
-        double py = layer->m_player1->getPosition().y;
-        bool left = layer->m_player1->m_isGoingLeft;
-
-        if ((tickCount & 15) == 0 || watched.empty()) {
-            double minX = left ? (px - 500.0) : (px - 100.0);
-            double maxX = left ? (px + 100.0) : (px + 500.0);
-
-            std::erase_if(watched, [&](WatchedEntry const& e) {
-                return !e.object || e.object->m_isDisabled ||
-                       e.object->m_positionX < minX - 110.0 || e.object->m_positionX > maxX + 110.0 ||
-                       std::abs(e.object->m_positionY - py) > 340.0;
-            });
-
-            double searchMinX = minX - 160.0;
-            double searchMaxX = maxX + 160.0;
-            auto lo = std::lower_bound(levelColliders.begin(), levelColliders.end(), searchMinX,
-                [](IndexedCollider const& c, double x) { return c.startX < x; });
-
-            int scanned = 0;
-            for (auto it = lo; it != levelColliders.end() && it->startX <= searchMaxX && watched.size() < ACTIVE_WATCH_CAP; ++it) {
-                if (++scanned > 260) break;
-                auto* obj = it->object;
-                if (obj->m_isDisabled || obj->m_positionX < minX || obj->m_positionX > maxX || std::abs(obj->m_positionY - py) > 300.0) {
-                    continue;
+        PlayerObject* players[2] = {layer->m_player1, layer->m_player2};
+        int n = layer->m_gameState.m_isDualMode && players[1] ? 2 : 1;
+        struct Zone { double x, y, lo, hi, vertical; } zones[2];
+        bool refresh = tickCount >= watchRefresh || watchedPlayers != n;
+        for (int i = 0; i < n; ++i) {
+            auto* p = players[i];
+            double x = p->getPositionX(), y = p->getPositionY();
+            bool side = p->m_isSideways;
+            zones[i] = {x, y, x - (side ? 300 : p->m_isGoingLeft ? 540 : 120),
+                              x + (side ? 300 : p->m_isGoingLeft ? 120 : 540), side ? 540. : 320.};
+            refresh |= std::abs(x - lastWatchX[i]) > 90 || std::abs(y - lastWatchY[i]) > 100;
+        }
+        if (refresh) {
+            watchRefresh = tickCount + 12;
+            watchedPlayers = n;
+            auto near = [&](GameObject* obj, double pad) {
+                if (!obj || obj->m_isDisabled) return false;
+                for (int i = 0; i < n; ++i) {
+                    auto& z = zones[i];
+                    if (obj->m_positionX >= z.lo-pad && obj->m_positionX <= z.hi+pad &&
+                        std::abs(obj->m_positionY-z.y) <= z.vertical+pad) return true;
                 }
-                bool exists = false;
-                for (auto const& w : watched) {
-                    if (w.object == obj) { exists = true; break; }
-                }
-                if (!exists) {
-                    watched.push_back({ obj, obj->m_positionX, obj->m_positionY, 0.0, 0.0, 0.0, 0.0, obj->getRotationX(), 0.0, -200 });
-                }
+                return false;
+            };
+            std::erase_if(watched, [&](auto const& w) { return !near(w.object, 64.); });
+            auto track = [&](GameObject* obj) {
+                if (!near(obj, 0.)) return;
+                for (auto const& w : watched) if (w.object == obj) return;
+                watched.push_back({obj, obj->m_positionX, obj->m_positionY, 0.,0.,0.,0.,obj->getRotationX(),0.,-200});
+            };
+            // Objects in mover groups get first choice of slots before static scenery.
+            auto count = dynamicColliders.size();
+            for (size_t j = 0; j < std::min<size_t>(count, 384) && watched.size() < ACTIVE_WATCH_CAP; ++j) {
+                track(dynamicColliders[dynScanCursor].object);
+                if (++dynScanCursor == count) dynScanCursor = 0;
             }
-
-            if (!dynamicColliders.empty() && watched.size() < ACTIVE_WATCH_CAP) {
-                size_t const totalDyn = dynamicColliders.size();
-                size_t const maxCheck = std::min<size_t>(totalDyn, 160);
-                for (size_t i = 0; i < maxCheck && watched.size() < ACTIVE_WATCH_CAP; ++i) {
-                    dynScanCursor = (dynScanCursor + 1) % totalDyn;
-                    auto* obj = dynamicColliders[dynScanCursor].object;
-                    if (!obj || obj->m_isDisabled || obj->m_positionX < minX || obj->m_positionX > maxX ||
-                        std::abs(obj->m_positionY - py) > 300.0) {
-                        continue;
-                    }
-                    bool exists = false;
-                    for (auto const& w : watched) {
-                        if (w.object == obj) { exists = true; break; }
-                    }
-                    if (!exists) {
-                        watched.push_back({ obj, obj->m_positionX, obj->m_positionY, 0.0, 0.0, 0.0, 0.0, obj->getRotationX(), 0.0, -200 });
-                    }
+            for (int i = 0; i < n; ++i) {
+                auto& z = zones[i];
+                lastWatchX[i] = z.x;
+                lastWatchY[i] = z.y;
+                auto mid = std::lower_bound(levelColliders.begin(), levelColliders.end(), z.x,
+                    [](auto const& o, double x) { return o.startX < x; });
+                auto l = mid, h = mid;
+                size_t cap = n == 2 && i == 0 ? ACTIVE_WATCH_CAP * 2 / 3 : ACTIVE_WATCH_CAP;
+                for (int j = 0; j < 300 && watched.size() < cap; ++j) {
+                    bool before = l != levelColliders.begin() && (l-1)->startX >= z.lo-160;
+                    bool after = h != levelColliders.end() && h->startX <= z.hi+160;
+                    if (!before && !after) break;
+                    if (!after || (before && z.x-(l-1)->startX < h->startX-z.x)) track((--l)->object);
+                    else track((h++)->object);
                 }
             }
         }
@@ -765,6 +872,7 @@ namespace {
                 auto* object = w.object;
                 Mover m;
                 m.object = object;
+                m.node = object->getPosition();
                 m.x = object->m_positionX;
                 m.y = object->m_positionY;
                 m.vx = w.vx;
@@ -797,6 +905,13 @@ namespace {
         }
     }
 
+    inline bool nearGhost(double x, double y, double gx, double gy, double radius) {
+        if (std::abs(x - gx) <= radius && std::abs(y - gy) <= radius) return true;
+        return buf.simSecond && buf.ghost2 &&
+            std::abs(x - buf.ghost2->getPositionX()) <= radius &&
+            std::abs(y - buf.ghost2->getPositionY()) <= radius;
+    }
+
     void placeMovers(int steps, double ghostX = 0.0, double ghostY = 0.0) {
         for (auto& m : movers) {
             if (steps == 0) {
@@ -812,7 +927,7 @@ namespace {
                     m.object->setRotationY(static_cast<float>(m.rotY));
                 }
                 if (!m.suppressPos) {
-                    m.object->setPosition({ static_cast<float>(m.x), static_cast<float>(m.y) });
+                    m.object->setPosition(m.node);
                     m.object->m_positionX = m.x;
                     m.object->m_positionY = m.y;
                 }
@@ -870,7 +985,7 @@ namespace {
             m.object->m_isOrientedBoxDirty = true;
             m.dirty = true;
 
-            if (std::abs(x - ghostX) <= m.syncRadius && std::abs(y - ghostY) <= m.syncRadius) {
+            if (nearGhost(x, y, ghostX, ghostY, m.syncRadius)) {
                 if (m.vrot != 0.0 && !m.suppressRot) {
                     double spun = m.vrot * steps;
                     m.object->setRotationX(static_cast<float>(m.rotX + spun));
@@ -993,20 +1108,49 @@ namespace {
         return true;
     }
 
+    // Simulation-only group overrides. No linear search through every disabled
+    // member for every collider. Old generations never dereference stale pointers.
+    struct GroupOverrides {
+        struct Slot { GameObject* key; uint32_t epoch; int state; };
+        std::array<Slot, 2048> slots{};
+        uint32_t epoch = 1;
+        int count = 0;
+        void clear() {
+            count = 0;
+            if (++epoch == 0) { slots.fill({}); epoch = 1; }
+        }
+        Slot& slot(GameObject* obj) {
+            auto x = reinterpret_cast<uintptr_t>(obj) >> 3;
+            size_t i = ((x ^ (x >> 11)) * 2654435761u) & (slots.size()-1);
+            while (slots[i].epoch == epoch && slots[i].key != obj)
+                i = (i+1) & (slots.size()-1);
+            return slots[i];
+        }
+        int get(GameObject* obj) {
+            if (!count) return 0;
+            auto& s = slot(obj);
+            return s.epoch == epoch ? s.state : 0;
+        }
+        bool set(GameObject* obj, bool on) {
+            auto& s = slot(obj);
+            if (s.epoch != epoch) {
+                if (count >= 1024) return false;
+                ++count;
+                s = {obj, epoch, 0};
+            }
+            s.state = on ? 1 : -1;
+            return true;
+        }
+    } overrides;
+
     void simToggle(CCArray* group, bool on) {
+        if (!group) return;
         int seen = 0;
         for (auto* object : CCArrayExt<GameObject*>(group)) {
-            if (!object || ++seen > 180) break;
-            if (!on) {
-                if (buf.simDisabled.size() < 128 && !vecContains(buf.simDisabled, object)) {
-                    buf.simDisabled.push_back(object);
-                }
-                continue;
-            }
-            std::erase(buf.simDisabled, object);
-            if (object->m_isGroupDisabled && buf.simEnabled.size() < 96 && !vecContains(buf.simEnabled, object)) {
+            if (!object || object->m_isDecoration) continue;
+            if (++seen > 1024 || !overrides.set(object, on)) { buf.incomplete = true; return; }
+            if (on && object->m_isGroupDisabled && !vecContains(buf.simEnabled, object))
                 buf.simEnabled.push_back(object);
-            }
         }
     }
 
@@ -1014,26 +1158,44 @@ namespace {
         scriptedMoves.clear();
         scriptedObjects.clear();
         scriptedHasRotate = false;
-        if (!Buffer::predictTriggers || !refPlayer || clickMs() > Buffer::budgetMs * 0.25) return;
-
+        if (!Buffer::predictTriggers || !refPlayer) return;
+        if (tickCount <= overflowUntil) { buf.incomplete = true; return; }
         ensureLevelIndexed(layer);
+        if (firedMoves.empty() && pendingSpawns.empty() && levelTriggers.empty()) return;
+        if (clickMs() > Buffer::budgetMs * 0.25) { buf.incomplete = true; return; }
+
         bool goingLeft = refPlayer->m_isGoingLeft;
         double px = refPlayer->getPositionX();
         double py = refPlayer->getPositionY();
-        double speedStep = std::max(static_cast<double>(std::abs(buf.tickDeltaCoord[0])), 2.2);
+        double speedStep = std::max(static_cast<double>(std::abs(buf.tickDeltaCoord[refPlayer == layer->m_player2 ? 1 : 0])), 2.2);
         double reach = (maxTotalTicks + 4) * speedStep + 35.0;
         float tickLength = (buf.tickLength > 0.05f && buf.tickLength < 1.f) ? buf.tickLength : TICK;
 
         double pathMinX = goingLeft ? (px - reach - 60.0) : (px - 60.0);
         double pathMaxX = goingLeft ? (px + 60.0) : (px + reach + 60.0);
-        double pathMinY = py - 280.0, pathMaxY = py + 280.0;
+        auto* partner = (layer->m_gameState.m_isDualMode && refPlayer == layer->m_player1)
+            ? layer->m_player2 : nullptr;
+        double otherY = partner ? partner->getPositionY() : py;
+        if (partner) {
+            double ox = partner->getPositionX();
+            double reach2 = (maxTotalTicks+4)*std::max(2.2,static_cast<double>(std::abs(buf.tickDeltaCoord[1]))) + 35.;
+            pathMinX = std::min(pathMinX,ox - (partner->m_isGoingLeft ? reach2 : 0.) - 60.);
+            pathMaxX = std::max(pathMaxX,ox + (partner->m_isGoingLeft ? 0. : reach2) + 60.);
+        }
+        double pathMinY = std::min(py, otherY) - 280.0;
+        double pathMaxY = std::max(py, otherY) + 280.0;
 
+        if (refPlayer->m_isSideways || (partner && partner->m_isSideways)) {
+            pathMinX -= 260.; pathMaxX += 260.;
+            pathMinY -= reach; pathMaxY += reach;
+        }
         int totalGroupInspected = 0;
         int totalChainVisited = 0;
 
         auto nearPath = [&](GameObject* object, ScriptedMove const& m) {
             if (m.lockPlayerX || m.lockPlayerY) {
-                return std::abs(object->m_positionX - px) <= 340.0 && std::abs(object->m_positionY - py) <= 280.0;
+                return object->m_positionX >= pathMinX-340. && object->m_positionX <= pathMaxX+340. &&
+                    object->m_positionY >= pathMinY && object->m_positionY <= pathMaxY;
             }
             double x = object->m_positionX, y = object->m_positionY;
             double x0 = x, x1 = x, y0 = y, y1 = y;
@@ -1053,21 +1215,25 @@ namespace {
             for (auto& so : scriptedObjects) {
                 if (so.object == object) return &so;
             }
-            if (scriptedObjects.size() >= SCRIPTED_OBJECT_LIMIT) return nullptr;
+            if (scriptedObjects.size() >= SCRIPTED_OBJECT_LIMIT) { buf.incomplete = true; return nullptr; }
             bool isMover = std::any_of(movers.begin(), movers.end(), [&](Mover const& mv) { return mv.object == object; });
             scriptedObjects.push_back({ object, object->m_positionX, object->m_positionY, object->getPosition(),
                 object->getRotationX(), object->getRotationY(), objectSyncRadius(object), isMover });
             return &scriptedObjects.back();
         };
 
-        auto addMove = [&](EffectGameObject* t, double x, TriggerKind kind, bool armed, int when, bool touch, CCRect const& tr) {
+        EffectGameObject* chainOrigin = nullptr;
+        auto addMove = [&](EffectGameObject* t, double x, TriggerKind kind, bool armed, int when, bool touch, CCRect const& tr, bool active = false) {
             if (static_cast<int>(scriptedMoves.size()) >= SCRIPTED_TRIGGER_LIMIT ||
                 totalGroupInspected > 650 || clickMs() > Buffer::budgetMs * 0.24) {
+                buf.incomplete = true;
                 return;
             }
-            int elapsed = (armed && when < 0) ? -when : -1;
+            int elapsed = active ? -when : -1;
 
             ScriptedMove m;
+            m.source = chainOrigin ? chainOrigin : t;
+            m.spawned = t->m_isSpawnTriggered && !chainOrigin;
             m.kind = kind;
             m.targetGroupID = t->m_targetGroupID;
             m.x = x;
@@ -1075,14 +1241,14 @@ namespace {
             m.touchRect = tr;
             m.initArmed = armed;
             m.armed = armed;
-            m.fromFired = (armed && when < 0);
+            m.fromFired = active;
             m.initFireStep = armed ? when : -1;
             m.fireStep = m.initFireStep;
             m.delay = armed ? 0 : when;
             m.anchorPlayerX = px;
             m.anchorPlayerY = py;
 
-            if (kind == TriggerKind::Stop) {
+            if (kind == TriggerKind::Stop || kind == TriggerKind::Unknown) {
                 scriptedMoves.push_back(m);
                 return;
             }
@@ -1097,6 +1263,7 @@ namespace {
                 return;
             }
             if (!fillMove(layer, t, kind, tickLength, m)) {
+                buf.incomplete = true;
                 return;
             }
             if (elapsed >= 0) {
@@ -1107,19 +1274,18 @@ namespace {
             bool any = false;
             int groupSeen = 0;
             for (auto* object : CCArrayExt<GameObject*>(group)) {
-                if (!object || ++groupSeen > 128 || ++totalGroupInspected > 650) break;
+                if (!object || ++groupSeen > 128 || ++totalGroupInspected > 650) { buf.incomplete = true; break; }
                 if (object == t || object->m_isDecoration || object->m_objectType == GameObjectType::Decoration || !nearPath(object, m)) {
                     continue;
                 }
                 if (auto* so = findOrAddScriptedObj(object)) {
-                    if (so->moveCount < 12) {
-                        so->moves[so->moveCount++] = moveIdx;
-                        if (m.fromFired) {
-                            if (kind == TriggerKind::Move) so->activeFiredMove = true;
-                            else if (kind == TriggerKind::Rotate) so->activeFiredRotate = true;
-                        }
-                        any = true;
+                    if (so->moveCount >= 12) { buf.incomplete = true; return; }
+                    so->moves[so->moveCount++] = moveIdx;
+                    if (m.fromFired) {
+                        if (kind == TriggerKind::Move) so->activeFiredMove = true;
+                        else if (kind == TriggerKind::Rotate) so->activeFiredRotate = true;
                     }
+                    any = true;
                 }
             }
             if (any) {
@@ -1137,36 +1303,41 @@ namespace {
             }
             bool rotate = (t->m_objectID == 1346);
             if (plainTrigger(t, rotate)) {
-                addMove(t, 0.0, rotate ? TriggerKind::Rotate : TriggerKind::Move, true, -elapsed, false, {});
+                addMove(t, 0.0, rotate ? TriggerKind::Rotate : TriggerKind::Move, true, -elapsed, false, {}, true);
             }
         }
 
         auto spawnChain = [&](auto&& self, int groupID, double x, bool armed, int when, int depth, bool touch, CCRect const& tr) -> void {
-            if (depth > 4 || totalChainVisited > 160 || totalGroupInspected > 650 ||
+            if (when > maxTotalTicks) return;
+            if (depth > 10 || totalChainVisited > 160 || totalGroupInspected > 650 ||
                 static_cast<int>(scriptedMoves.size()) >= SCRIPTED_TRIGGER_LIMIT ||
                 clickMs() > Buffer::budgetMs * 0.24) {
+                buf.incomplete = true;
                 return;
             }
             auto* group = layer->getGroup(groupID);
             if (!group) return;
             int seen = 0;
             for (auto* object : CCArrayExt<GameObject*>(group)) {
-                if (!object || ++seen > 64 || ++totalChainVisited > 160) break;
-                if (static_cast<int>(scriptedMoves.size()) >= SCRIPTED_TRIGGER_LIMIT) break;
+                if (!object || ++seen > 64 || ++totalChainVisited > 160) { buf.incomplete = true; break; }
+                if (static_cast<int>(scriptedMoves.size()) >= SCRIPTED_TRIGGER_LIMIT) { buf.incomplete = true; break; }
                 int id = object->m_objectID;
                 if (id != 901 && id != 1346 && id != 1049 && id != 1268 && id != 1616) continue;
-                auto* c = static_cast<EffectGameObject*>(object);
+                auto* c = typeinfo_cast<EffectGameObject*>(object);
+                if (!c) { buf.incomplete = true; return; }
                 if (!c->m_isSpawnTriggered) continue;
                 if (id == 1268) {
-                    if (plainSpawn(c)) {
-                        self(self, c->m_targetGroupID, x, armed, when + spawnSteps(c, tickLength), depth + 1, touch, tr);
-                    }
+                    if (!plainSpawn(c)) { buf.incomplete = true; return; }
+                    self(self, c->m_targetGroupID, x, armed, when + spawnSteps(c, tickLength), depth + 1, touch, tr);
                 } else if (id == 1049) {
                     if (c->m_targetGroupID > 0) addMove(c, x, TriggerKind::Toggle, armed, when, touch, tr);
                 } else if (id == 1616) {
                     if (c->m_targetGroupID > 0) addMove(c, x, TriggerKind::Stop, armed, when, touch, tr);
                 } else if (plainTrigger(c, id == 1346)) {
                     addMove(c, x, id == 1346 ? TriggerKind::Rotate : TriggerKind::Move, armed, when, touch, tr);
+                } else {
+                    buf.incomplete = true;
+                    return;
                 }
             }
         };
@@ -1181,18 +1352,26 @@ namespace {
 
         double trigMinX = goingLeft ? (px - reach) : (px - 2.0);
         double trigMaxX = goingLeft ? (px + 2.0) : (px + reach);
-        auto it = std::lower_bound(levelTriggers.begin(), levelTriggers.end(), trigMinX,
+        auto it = std::lower_bound(levelTriggers.begin(), levelTriggers.end(), pathMinX,
             [](auto const& m, double x) { return m.x < x; });
-        for (; it != levelTriggers.end() && it->x <= trigMaxX; ++it) {
+        for (; it != levelTriggers.end() && it->x <= pathMaxX; ++it) {
+            if (!it->touchTriggered && (it->x < trigMinX || it->x > trigMaxX)) continue;
             if (static_cast<int>(scriptedMoves.size()) >= SCRIPTED_TRIGGER_LIMIT ||
                 totalGroupInspected > 650 || clickMs() > Buffer::budgetMs * 0.24) {
+                buf.incomplete = true;
                 break;
             }
-            if (it->trigger->m_activated) continue;
+            if (it->trigger->m_activated && !it->trigger->m_isMultiTriggered) continue;
+            if (std::any_of(firedMoves.begin(), firedMoves.end(), [&](auto const& active) {
+                return active.trigger == it->trigger;
+            })) continue;
+            CCRect touch = it->touchTriggered ? it->trigger->getObjectRect() : CCRect{};
             if (it->kind == TriggerKind::Spawn) {
-                spawnChain(spawnChain, it->trigger->m_targetGroupID, it->x, false, spawnSteps(it->trigger, tickLength), 0, it->touchTriggered, it->touchRect);
+                chainOrigin = it->trigger;
+                spawnChain(spawnChain, it->trigger->m_targetGroupID, it->x, false, spawnSteps(it->trigger, tickLength), 0, it->touchTriggered, touch);
+                chainOrigin = nullptr;
             } else {
-                addMove(it->trigger, it->x, it->kind, false, 0, it->touchTriggered, it->touchRect);
+                addMove(it->trigger, it->x, it->kind, false, 0, it->touchTriggered, touch);
             }
         }
 
@@ -1202,7 +1381,7 @@ namespace {
             return;
         }
 
-        // Suppress blind linear Mover extrapolation on axes already driven by an exact active firedMoves trigger
+        // Do not extrapolate movement twice when an active trigger drives the object.
         for (auto const& so : scriptedObjects) {
             if (!so.mover || (!so.activeFiredMove && !so.activeFiredRotate)) continue;
             for (auto& mv : movers) {
@@ -1221,6 +1400,8 @@ namespace {
             m.fireStep = m.initFireStep;
             m.toggled = false;
             m.stopped = false;
+            m.started = false;
+            m.lockedX = m.lockedY = 0.;
             m.stepActive = false;
             if (m.centerObj) {
                 m.cx = m.centerObj->m_positionX;
@@ -1247,7 +1428,7 @@ namespace {
                 o.object->setObjectRectDirty(true);
                 o.object->m_isOrientedBoxDirty = true;
             }
-            o.placed = false;
+            o.placed = o.synced = false;
             o.lastX = o.lastY = o.lastSpin = -1e30;
         }
     }
@@ -1263,6 +1444,10 @@ namespace {
         for (size_t i = 0; i < scriptedMoves.size(); ++i) {
             auto& m = scriptedMoves[i];
             if (!m.armed) {
+                if (m.source && !m.spawned) {
+                    int state = overrides.get(m.source);
+                    if (state < 0 || (!state && m.source->m_isGroupDisabled) || m.source->m_isDisabled) continue;
+                }
                 bool reached = false;
                 if (m.touchTriggered) {
                     if (!haveRects) {
@@ -1270,7 +1455,8 @@ namespace {
                         if (second && g2) r2 = g2->getObjectRect();
                         haveRects = true;
                     }
-                    reached = r1.intersectsRect(m.touchRect) || (second && g2 && r2.intersectsRect(m.touchRect));
+                    auto area = m.source && !m.spawned ? m.source->getObjectRect() : m.touchRect;
+                    reached = r1.intersectsRect(area) || (second && g2 && r2.intersectsRect(area));
                 } else {
                     reached = left ? (gx <= m.x) : (gx >= m.x);
                 }
@@ -1281,16 +1467,21 @@ namespace {
                     m.anchorPlayerY = gy;
                 }
             }
+            if (m.kind == TriggerKind::Unknown) {
+                if (m.armed && tick >= m.fireStep) buf.incomplete = true;
+                continue;
+            }
             if (m.kind == TriggerKind::Stop) {
                 if (m.armed && !m.stopped && tick >= m.fireStep) {
                     m.stopped = true;
                     for (size_t j = 0; j < scriptedMoves.size(); ++j) {
                         if (j == i) continue;
                         auto& other = scriptedMoves[j];
-                        if (other.targetGroupID == m.targetGroupID &&
+                        if (other.armed && other.fireStep <= tick && other.targetGroupID == m.targetGroupID &&
                             (other.kind == TriggerKind::Move || other.kind == TriggerKind::Rotate)) {
                             other.stopped = true;
-                            other.stepActive = false;
+                            // Keep the accumulated transform; a stop must not
+                            // return a mover to its original position.
                         }
                     }
                 }
@@ -1315,10 +1506,18 @@ namespace {
                 m.stepActive = false;
                 continue;
             }
+            if (!m.started) {
+                m.started = true;
+                m.anchorPlayerX = gx;
+                m.anchorPlayerY = gy;
+            }
             int elapsed = nextStep - m.fireStep;
             m.stepF = (m.steps < 0.5 ? 1.0 : easeMove(m.easing, m.rate, elapsed / m.steps)) - m.from;
-            m.stepActiveLock = (m.lockPlayerX || m.lockPlayerY) && (m.steps < 0.5 || elapsed <= m.steps);
-            if (m.stepF == 0.0 && !m.stepActiveLock) {
+            if (m.steps >= 0.5 && elapsed <= m.steps) {
+                if (m.lockPlayerX) m.lockedX = gx - m.anchorPlayerX;
+                if (m.lockPlayerY) m.lockedY = gy - m.anchorPlayerY;
+            }
+            if (m.stepF == 0. && m.lockedX == 0. && m.lockedY == 0.) {
                 m.stepActive = false;
                 continue;
             }
@@ -1345,16 +1544,12 @@ namespace {
                     if (!m.stepActive) continue;
                     any = true;
                     if (m.kind == TriggerKind::Move) {
-                        x += m.dx * m.stepF;
-                        y += m.dy * m.stepF;
-                        if (m.stepActiveLock) {
-                            if (m.lockPlayerX) x += (ghostX - m.anchorPlayerX);
-                            if (m.lockPlayerY) y += (ghostY - m.anchorPlayerY);
-                        }
+                        x += m.dx * m.stepF + m.lockedX;
+                        y += m.dy * m.stepF + m.lockedY;
                     }
                 }
                 if (!any && !o.placed) continue;
-                if (o.placed && !(o.mover && !o.activeFiredMove) && x == o.lastX && y == o.lastY) continue;
+                if (o.synced && !(o.mover && !o.activeFiredMove) && x == o.lastX && y == o.lastY) continue;
                 o.lastX = x;
                 o.lastY = y;
                 o.object->m_positionX = x;
@@ -1363,7 +1558,7 @@ namespace {
                 o.object->m_isOrientedBoxDirty = true;
                 o.placed = true;
 
-                if (std::abs(x - ghostX) <= o.syncRadius && std::abs(y - ghostY) <= o.syncRadius) {
+                if ((o.synced = nearGhost(x, y, ghostX, ghostY, o.syncRadius))) {
                     o.object->setPosition({ static_cast<float>(x), static_cast<float>(y) });
                 }
             }
@@ -1377,12 +1572,8 @@ namespace {
             for (uint8_t idx = 0; idx < o.moveCount; ++idx) {
                 auto const& m = scriptedMoves[o.moves[idx]];
                 if (!m.stepActive || m.kind != TriggerKind::Move) continue;
-                x += m.dx * m.stepF;
-                y += m.dy * m.stepF;
-                if (m.stepActiveLock) {
-                    if (m.lockPlayerX) x += (ghostX - m.anchorPlayerX);
-                    if (m.lockPlayerY) y += (ghostY - m.anchorPlayerY);
-                }
+                x += m.dx * m.stepF + m.lockedX;
+                y += m.dy * m.stepF + m.lockedY;
             }
             o.tempX = x;
             o.tempY = y;
@@ -1419,7 +1610,12 @@ namespace {
                 }
             }
             if (!any && !o.placed) continue;
-            if (o.placed && !(o.mover && !o.activeFiredMove) && x == o.lastX && y == o.lastY && spin == o.lastSpin) continue;
+            if (o.synced && !o.mover && x == o.lastX && y == o.lastY && spin == o.lastSpin) {
+                // Pass one temporarily replaced the rotated coordinates.
+                o.object->m_positionX = x;
+                o.object->m_positionY = y;
+                continue;
+            }
             o.lastX = x;
             o.lastY = y;
             o.lastSpin = spin;
@@ -1429,7 +1625,7 @@ namespace {
             o.object->m_isOrientedBoxDirty = true;
             o.placed = true;
 
-            if (std::abs(x - ghostX) <= o.syncRadius && std::abs(y - ghostY) <= o.syncRadius) {
+            if ((o.synced = nearGhost(x, y, ghostX, ghostY, o.syncRadius))) {
                 o.object->setPosition({ static_cast<float>(x), static_cast<float>(y) });
                 if (spin != 0.0 || o.rotated) {
                     o.object->setRotationX(static_cast<float>(o.rotX + spin));
@@ -1440,58 +1636,21 @@ namespace {
         }
     }
 
-    void markTopLevelNodes(PlayLayer* layer) {
-        buf.levelMarkCount = 0;
-        auto add = [](CCNode* n) {
-            if (n && buf.levelMarkCount < 3) {
-                buf.levelMarks[buf.levelMarkCount++] = { n, n->getChildrenCount() };
-            }
-        };
-        add(layer);
-        add(layer->m_objectLayer);
-        if (layer->m_aboveShaderObjectLayer && layer->m_aboveShaderObjectLayer != layer->m_objectLayer) {
-            add(layer->m_aboveShaderObjectLayer);
-        }
-    }
-
-    void sweepTopLevelNodes() {
-        for (int i = 0; i < buf.levelMarkCount; ++i) {
-            auto const& m = buf.levelMarks[i];
-            auto* kids = m.node->getChildren();
-            while (kids && kids->count() > m.count) {
-                m.node->removeChild(static_cast<CCNode*>(kids->lastObject()), true);
-            }
-        }
-        buf.levelMarkCount = 0;
-    }
-
     struct ScopedClickWorld {
         ScopedClickWorld(PlayLayer* layer, PlayerObject* p1, int maxTicks) {
             if (++clickWorldDepth == 1) {
-                markTopLevelNodes(layer);
                 collectMoversOnce();
                 collectScriptedOnce(layer, p1, maxTicks);
             }
         }
         ~ScopedClickWorld() {
             if (--clickWorldDepth == 0) {
-                restoreScriptedRunPositions();
-                if (!movers.empty()) {
-                    placeMovers(0);
-                    movers.clear();
-                }
+                if (!scriptedObjects.empty()) restoreScriptedRunPositions();
+                if (!movers.empty()) placeMovers(0);
+                movers.clear();
                 scriptedObjects.clear();
                 scriptedMoves.clear();
                 scriptedHasRotate = false;
-                if (buf.ghost1) {
-                    buf.ghost1->stopAllActions();
-                    buf.ghost1->stopParticles();
-                }
-                if (buf.ghost2) {
-                    buf.ghost2->stopAllActions();
-                    buf.ghost2->stopParticles();
-                }
-                sweepTopLevelNodes();
             }
         }
     };
@@ -1518,6 +1677,10 @@ namespace {
         buf.ghostNeedsModeRestore2 = false;
         buf.ghostNeedsScaleRestore1 = false;
         buf.ghostNeedsScaleRestore2 = false;
+        buf.tickLength = TICK;
+        buf.tickDeltaCoord[0] = buf.tickDeltaCoord[1] = 0.f;
+        buf.updatingPlayer = -1;
+        buf.resetting = false;
         buf.owner = nullptr;
         forgetLevelIndex();
         buf.chan[0].fullReset();
@@ -1527,9 +1690,11 @@ namespace {
     PlayerObject* makeGhost(PlayLayer* layer) {
         if (!buf.ghostLayer) {
             buf.ghostLayer = CCLayer::create();
+            if (!buf.ghostLayer) return nullptr;
             buf.ghostLayer->retain();
         }
         auto* ghost = PlayerObject::create(1, 1, layer, buf.ghostLayer, true);
+        if (!ghost) return nullptr;
         ghost->retain();
         ghost->setPosition(CCPoint(0.f, 105.f));
         ghost->setVisible(false);
@@ -1590,9 +1755,10 @@ namespace {
                    (type == T::SwingPortal && ghost->m_isSwing) ||
                    (type == T::CubePortal && !ghost->m_isShip && !ghost->m_isBall && !ghost->m_isBird &&
                     !ghost->m_isDart && !ghost->m_isRobot && !ghost->m_isSpider && !ghost->m_isSwing);
-        if (now) return true;
+        if (now) { buf.transition=buf.simTick; return true; }
 
         buf.ghostSwitched = true;
+        buf.transition = buf.simTick;
         (ghost == buf.ghost1 ? buf.ghostNeedsModeRestore1 : buf.ghostNeedsModeRestore2) = true;
         if (ghost->m_isShip) ghost->toggleFlyMode(false, true);
         if (ghost->m_isBall) ghost->toggleRollMode(false, true);
@@ -1624,28 +1790,93 @@ namespace {
                    : real->m_isSpider ? T::SpiderPortal
                    : real->m_isSwing  ? T::SwingPortal
                                       : T::CubePortal;
+        int savedTransition = buf.transition;
         bool savedSwitch = buf.ghostSwitched;
         setGhostMode(ghost, realType);
         buf.ghostSwitched = savedSwitch;
+        buf.transition = savedTransition;
+    }
+
+    // Binding names changed across Geode revisions. Select fields at compile
+    // time without relying on structure offsets or sharing collision containers.
+    template<class P>
+    void copyContactState(P* ghost, P* real) {
+#define CBF_COPY(field) if constexpr (requires { ghost->field = real->field; }) ghost->field = real->field
+#define CBF_ALIAS(field,legacy) CBF_COPY(field); else CBF_COPY(legacy)
+        CBF_ALIAS(m_slopeIsDownhill,m_slopeFlipGravityRelated);
+        CBF_ALIAS(m_ringJumpedSincePress,m_padRingRelated);
+        CBF_ALIAS(m_hasStartedFalling,m_maybeIsFalling);
+        CBF_ALIAS(m_landedSinceFlip,m_isOnGround3);
+        CBF_ALIAS(m_usedRingThisStep,m_ringJumpRelated);
+        CBF_ALIAS(m_lastSlopeSnapOffset,m_blackOrbRelated);
+        CBF_ALIAS(m_statePreJump,m_stateRingJump2);
+        CBF_ALIAS(m_slopeResnapped,m_maybeUpsideDownSlope);
+        CBF_ALIAS(m_reverseCooldown,m_reverseRelated);
+        CBF_ALIAS(m_reverseSyncStep,m_maybeReverseAcceleration);
+        CBF_ALIAS(m_touchingGround,m_isOnGround2);
+        CBF_ALIAS(m_diagonalYStep,m_yVelocityRelated3);
+        CBF_ALIAS(m_stateNoWallPush,m_maybeStateForce2);
+        CBF_ALIAS(m_wasTouchingGround,m_isOnGround4);
+#undef CBF_ALIAS
+        CBF_COPY(m_lastPlayerPos);
+        CBF_COPY(m_lastPortalPos);
+        CBF_COPY(m_wasTeleported);
+        CBF_COPY(m_isRising);
+        CBF_COPY(m_lastRotation);
+        CBF_COPY(m_prevCollisionBottom);
+        CBF_COPY(m_prevCollisionTop);
+        CBF_COPY(m_collidingBetweenSteps);
+        CBF_COPY(m_collidingWithLeft);
+        CBF_COPY(m_collidingWithRight);
+        CBF_COPY(m_noPotentialSlope);
+        CBF_COPY(m_slopeCenterOffset);
+        CBF_COPY(m_lastSlopeSnapY);
+        CBF_COPY(m_lastSlopeSnapAtFarEdge);
+        CBF_COPY(m_lastSlopeSnapAtNearEdge);
+        CBF_COPY(m_slopeJumpCount);
+        CBF_COPY(m_groundObjectMaterial);
+        CBF_COPY(m_specialGroundHit);
+        CBF_COPY(m_wasCollidingTopOrBottom);
+        CBF_COPY(m_touchedCustomRing);
+        CBF_COPY(m_usedRings);
+        CBF_COPY(m_touchedRings);
+        CBF_COPY(m_touchedForceIds);
+        CBF_COPY(m_hasEverJumped);
+        CBF_COPY(m_hasEverHitRing);
+        CBF_COPY(m_inputsLocked);
+        CBF_COPY(m_fallStartY);
+        CBF_COPY(m_isOutOfBounds);
+        CBF_COPY(m_decreaseBoostSlide);
+        CBF_COPY(m_potentialSlopeMap);
+        CBF_COPY(m_rotateObjectsRelated);
+#undef CBF_COPY
     }
 
     void copyState(PlayerObject* ghost, PlayerObject* real) {
         ghost->setVisible(false);
         bool& needsModeRestore = (ghost == buf.ghost1) ? buf.ghostNeedsModeRestore1 : buf.ghostNeedsModeRestore2;
-        if (needsModeRestore) {
+        if (needsModeRestore || ghost->m_isShip != real->m_isShip || ghost->m_isBall != real->m_isBall ||
+            ghost->m_isBird != real->m_isBird || ghost->m_isDart != real->m_isDart ||
+            ghost->m_isRobot != real->m_isRobot || ghost->m_isSpider != real->m_isSpider ||
+            ghost->m_isSwing != real->m_isSwing) {
             syncGhostModeToReal(ghost, real);
             needsModeRestore = false;
         }
         bool& needsScaleRestore = (ghost == buf.ghost1) ? buf.ghostNeedsScaleRestore1 : buf.ghostNeedsScaleRestore2;
-        if (needsScaleRestore) {
+        if (needsScaleRestore || (ghost->m_vehicleSize < 1.f) != (real->m_vehicleSize < 1.f)) {
             ghost->togglePlayerScale(real->m_vehicleSize < 1.f, true);
             needsScaleRestore = false;
         }
-        if (ghost->m_touchingRings && ghost->m_touchingRings->count() > 0) {
+        if (ghost->m_touchingRings && ghost->m_touchingRings != real->m_touchingRings &&
+            ghost->m_touchingRings->count() > 0) {
             ghost->m_touchingRings->removeAllObjects();
         }
         ghost->copyAttributes(real);
-        if (real->m_touchingRings && ghost->m_touchingRings && real->m_touchingRings->count() > 0) {
+        copyContactState(ghost,real);
+        ghost->m_isSecondPlayer = real->m_isSecondPlayer;
+        ghost->m_isDead = false;
+        if (real->m_touchingRings && ghost->m_touchingRings &&
+            ghost->m_touchingRings != real->m_touchingRings && real->m_touchingRings->count() > 0) {
             ghost->m_touchingRings->addObjectsFromArray(real->m_touchingRings);
         }
         ghost->setScaleX(real->getScaleX());
@@ -1665,13 +1896,6 @@ namespace {
         ghost->m_lastActivatedPortal = real->m_lastActivatedPortal;
 
         CCPoint pos = real->getPosition();
-        if (buf.ghostShiftX != 0.f) {
-            if (real->m_isSideways) {
-                pos.y += (real->m_isGoingLeft ? -buf.ghostShiftX : buf.ghostShiftX);
-            } else {
-                pos.x += (real->m_isGoingLeft ? -buf.ghostShiftX : buf.ghostShiftX);
-            }
-        }
         ghost->setPosition(pos);
         ghost->m_position = pos;
         ghost->m_lastPosition = real->m_lastPosition;
@@ -1681,7 +1905,6 @@ namespace {
         ghost->m_wasJumpBuffered = real->m_wasJumpBuffered;
         ghost->m_stateJumpBuffered = real->m_stateJumpBuffered;
         ghost->m_stateRingJump = real->m_stateRingJump;
-        ghost->m_stateRingJump2 = real->m_stateRingJump2;
         ghost->m_wasRobotJump = real->m_wasRobotJump;
         ghost->m_touchedRing = real->m_touchedRing;
         ghost->m_touchedPad = real->m_touchedPad;
@@ -1697,9 +1920,7 @@ namespace {
         ghost->m_isGoingLeft = real->m_isGoingLeft;
         ghost->m_isSideways = real->m_isSideways;
         ghost->m_reverseSync = real->m_reverseSync;
-        ghost->m_reverseRelated = real->m_reverseRelated;
         ghost->m_maybeReverseSpeed = real->m_maybeReverseSpeed;
-        ghost->m_maybeReverseAcceleration = real->m_maybeReverseAcceleration;
         ghost->m_speedMultiplier = real->m_speedMultiplier;
         ghost->m_gravity = real->m_gravity;
         ghost->m_yStart = real->m_yStart;
@@ -1714,34 +1935,24 @@ namespace {
         ghost->m_fallSpeed = real->m_fallSpeed;
         ghost->m_yVelocityBeforeSlope = real->m_yVelocityBeforeSlope;
         ghost->m_yVelocityRelated = real->m_yVelocityRelated;
-        ghost->m_yVelocityRelated3 = real->m_yVelocityRelated3;
         ghost->m_groundYVelocity = real->m_groundYVelocity;
         ghost->m_accelerationOrSpeed = real->m_accelerationOrSpeed;
         ghost->m_isAccelerating = real->m_isAccelerating;
-        ghost->m_maybeIsFalling = real->m_maybeIsFalling;
-        ghost->m_isOnGround2 = real->m_isOnGround2;
-        ghost->m_isOnGround3 = real->m_isOnGround3;
-        ghost->m_isOnGround4 = real->m_isOnGround4;
         ghost->m_stateOnGround = real->m_stateOnGround;
         ghost->m_lastLandTime = real->m_lastLandTime;
         ghost->m_lastJumpTime = real->m_lastJumpTime;
         ghost->m_lastFlipTime = real->m_lastFlipTime;
         ghost->m_lastSpiderFlipTime = real->m_lastSpiderFlipTime;
         ghost->m_lastGroundedPos = real->m_lastGroundedPos;
-        ghost->m_blackOrbRelated = real->m_blackOrbRelated;
-        ghost->m_padRingRelated = real->m_padRingRelated;
-        ghost->m_ringJumpRelated = real->m_ringJumpRelated;
 
         ghost->m_isOnSlope = real->m_isOnSlope;
         ghost->m_wasOnSlope = real->m_wasOnSlope;
         ghost->m_slopeVelocity = real->m_slopeVelocity;
-        ghost->m_maybeUpsideDownSlope = real->m_maybeUpsideDownSlope;
         ghost->m_currentSlope = real->m_currentSlope;
         ghost->m_currentSlope2 = real->m_currentSlope2;
         ghost->m_currentPotentialSlope = real->m_currentPotentialSlope;
         ghost->m_isCollidingWithSlope = real->m_isCollidingWithSlope;
         ghost->m_collidingWithSlopeId = real->m_collidingWithSlopeId;
-        ghost->m_slopeFlipGravityRelated = real->m_slopeFlipGravityRelated;
         ghost->m_slopeAngle = real->m_slopeAngle;
         ghost->m_slopeAngleRadians = real->m_slopeAngleRadians;
         ghost->m_slopeRotation = real->m_slopeRotation;
@@ -1783,7 +1994,6 @@ namespace {
         ghost->m_stateFlipGravity = real->m_stateFlipGravity;
         ghost->m_stateNoAutoJump = real->m_stateNoAutoJump;
         ghost->m_stateScale = real->m_stateScale;
-        ghost->m_maybeStateForce2 = real->m_maybeStateForce2;
 
         ghost->setObjectRectDirty(true);
         ghost->m_isOrientedBoxDirty = true;
@@ -1794,7 +2004,8 @@ namespace {
         if (object->m_objectID != 747) {
             return object->m_objectID == 749;
         }
-        auto* t = static_cast<TeleportPortalObject*>(object);
+        auto* t = typeinfo_cast<TeleportPortalObject*>(object);
+        if (!t) return false;
         if (t->m_staticForceEnabled || t->m_redirectForceEnabled || t->m_redirectDash) {
             return false;
         }
@@ -1813,6 +2024,7 @@ namespace {
             g->m_position = pos;
             g->m_lastPosition = g->m_lastPosition + shift;
             g->m_isOnGround = false;
+            buf.redirected = true;
             g->setObjectRectDirty(true);
             g->m_isOrientedBoxDirty = true;
         }
@@ -1824,76 +2036,79 @@ namespace {
             g->flipGravity(!g->m_isUpsideDown, true);
         }
         buf.ghostSwitched = true;
+        buf.transition = buf.simTick;
         return true;
     }
 
     bool ghostSoloPortal(PlayerObject* g, GameObject* object) {
         if (object->m_objectType != GameObjectType::SoloPortal) return false;
+        if (buf.owner && buf.owner->m_level && buf.owner->m_level->m_twoPlayerMode) return false;
         if (g == buf.ghost2 && buf.simSecond && buf.ghost1) {
-            float savedShift = buf.ghostShiftX;
-            buf.ghostShiftX = 0.f;
+
             copyState(buf.ghost1, g);
-            buf.ghostShiftX = savedShift;
+
             buf.ghostNeedsModeRestore1 = true;
             buf.held1 = buf.held2;
+            buf.ignored[0] = buf.ignored[1];
+            buf.repeatable[0] = buf.repeatable[1];
+            auto promote = [](auto& used) {
+                for (auto& entry : used) entry.second = (entry.second & 2) ? 1 : 0;
+            };
+            promote(buf.simUsed);
+            promote(buf.orbsUsed);
+            buf.realRect1 = buf.realRect2;
+            buf.g1IsRealP2 = true;
+            buf.ghost1->m_isSecondPlayer = false;
         }
         buf.simSecond = false;
         buf.ghostSwitched = true;
+        buf.transition = buf.simTick;
         return true;
     }
 
     bool ghostDualPortal(PlayerObject* g, GameObject* object) {
         if (object->m_objectType != GameObjectType::DualPortal) return false;
         if (buf.simSecond) return true;
+        if (buf.owner && buf.owner->m_level && buf.owner->m_level->m_twoPlayerMode)
+            return false; // A second independent input stream cannot be inferred.
         if (g != buf.ghost1 || !buf.ghost2) return false;
         auto* g2 = buf.ghost2;
-        float savedShift = buf.ghostShiftX;
-        buf.ghostShiftX = 0.f;
+
         copyState(g2, g);
-        buf.ghostShiftX = savedShift;
+        g2->m_isSecondPlayer = true;
         buf.ghostNeedsModeRestore2 = true;
         g2->setPosition(g->getPosition());
         g2->m_position = g->m_position;
         g2->m_lastPosition = g->m_lastPosition;
         g2->flipGravity(!g->m_isUpsideDown, true);
-        pressGhost(g2, buf.held1);
+        buf.ignored[1].clear();
+        buf.repeatable[1].clear();
+        for (auto& entry : buf.simUsed) entry.second &= 1;
+        for (auto& entry : buf.orbsUsed) entry.second &= 1;
+        buf.realRect2 = g2->getObjectRect();
+        // copyState already copied the input buffer. Re-pressing here can
+        // activate a ring or jump again on the very frame a dual starts.
+        buf.held2 = buf.held1;
+        g2->m_holdingButtons[static_cast<int>(PlayerButton::Jump)] = buf.held2;
         buf.simSecond = true;
         buf.ghostSwitched = true;
+        buf.transition = buf.simTick;
         return true;
     }
 
     // -------------------------------------------------------------------------
     // Hold Statistics & Per-Ghost Object Snapshots
     // -------------------------------------------------------------------------
-    constexpr int HOLD_SAMPLES = 8;
-
-    struct HoldStats {
-        int samples[HOLD_SAMPLES] = {};
-        int count = 0;
-        int index = 0;
-
-        void add(int ticks) {
-            samples[index] = std::clamp(ticks, 1, 240);
-            index = (index + 1) % HOLD_SAMPLES;
-            count = std::min(count + 1, HOLD_SAMPLES);
-        }
-
-        int pick(int fallback, int percent) const {
-            if (count == 0) return fallback;
-            int tmp[HOLD_SAMPLES];
-            std::copy(samples, samples + count, tmp);
-            int at = std::min(count - 1, count * percent / 100);
-            std::nth_element(tmp, tmp + at, tmp + count);
-            return tmp[at];
-        }
-    };
-
-    HoldStats tapHold, robotHold;
-
     InputKind kindOf(PlayerObject* p) {
-        if (!p || p->m_isShip) return InputKind::Other;
+        if (!p) return InputKind::Cube;
         if (p->m_isDart) return InputKind::Wave;
-        return p->m_isRobot ? InputKind::Robot : InputKind::Tap;
+        if (p->m_isShip) return InputKind::Ship;
+        if (p->m_isRobot) return InputKind::Robot;
+        if (p->m_isBall) return InputKind::Ball;
+        if (p->m_isSpider) return InputKind::Spider;
+        if (p->m_isBird) return InputKind::Ufo;
+        if (p->m_isSwing) return InputKind::Swing;
+        return InputKind::Cube;
     }
 
     PlayerObject* controlledPlayer(PlayLayer* layer, bool isPlayer1) {
@@ -1914,23 +2129,54 @@ namespace {
     void recordRealInput(bool down, bool isPlayer1, PlayLayer* layer) {
         auto& ch = buf.chan[isPlayer1 ? 0 : 1];
         PlayerObject* target = controlledPlayer(layer, isPlayer1);
-        if (down) {
-            ch.pressTick = tickCount;
-            ch.pressKind = kindOf(target);
+        auto& history=ch.rhythm;
+        auto* first=layer ? layer->m_player1 : nullptr;
+        auto* second=first && layer->m_gameState.m_isDualMode ? layer->m_player2 : nullptr;
+        if (!first || !target || first->m_isDead || target->m_isDead ||
+            target->m_controlsDisabled || target->m_isLocked || buf.resetting) {
+            history={};
             return;
         }
-        if (ch.pressTick < 0) return;
-        int held = tickCount - ch.pressTick;
-        ch.pressTick = -1;
-        switch (ch.pressKind) {
-            case InputKind::Tap: tapHold.add(held); break;
-            case InputKind::Robot: robotHold.add(held); break;
-            default: break;
+        Route key;
+        key.route=unsigned(down) | (unsigned(isPlayer1)<<1) | (unsigned(target==second)<<2)
+            | (unsigned(second && layer->m_level && layer->m_level->m_twoPlayerMode)<<3);
+        unsigned shape=key.route;
+        for (int lane=0; lane<(second?2:1); ++lane) {
+            auto* p=lane?second:first;
+            auto pos=p->getPosition();
+            if (!(std::abs(pos.x)<1.e8f && std::abs(pos.y)<1.e8f)) { history={}; return; }
+            key.x[lane]=static_cast<int>(std::floor(pos.x/6.f));
+            key.y[lane]=static_cast<int>(std::floor(pos.y/6.f));
+            auto mode=static_cast<unsigned>(kindOf(p))+1u;
+            unsigned flags=mode | (unsigned(p->m_isUpsideDown)<<4) | (unsigned(p->m_isGoingLeft)<<5)
+                | (unsigned(p->m_isSideways)<<6) | (unsigned(p->m_vehicleSize<1.f)<<7)
+                | (unsigned(p->m_isDashing)<<8) | (unsigned(p->m_yVelocity<0)<<9)
+                | (unsigned(p->m_isOnGround)<<10);
+            float speed=static_cast<float>(p->m_playerSpeed);
+            if (!(speed>=-100.f && speed<=100.f)) { history={}; return; }
+            key.flags[lane]=flags | (static_cast<unsigned>(std::lround((speed+100.f)*64.f))<<11);
+            shape|=mode<<(4+lane*4);
         }
-    }
+        history.observe(key,shape,tickCount,stepScale());
 
-    int holdEstimate() {
-        return tapHold.pick(st(12), 50);
+        auto record = [&](HoldStats& samples, int start) {
+            int duration = tickCount-start;
+            if (start < 0 || duration < 1 || duration > 240) return;
+            if (samples.last>=0 && tickCount-samples.last>480) samples={};
+            samples.add(static_cast<int>(std::lround(duration / stepScale())));
+            samples.last = tickCount;
+        };
+        if (down) {
+            record(ch.gaps[static_cast<unsigned>(ch.gapKind)],ch.gapTick);
+            ch.gapTick = -1;
+            ch.pressTick = tickCount;
+            ch.pressKind = kindOf(target);
+        } else {
+            record(ch.holds[static_cast<unsigned>(ch.pressKind)],ch.pressTick);
+            ch.pressTick = -1;
+            ch.gapKind = kindOf(target);
+            ch.gapTick = tickCount;
+        }
     }
 
     ObjSnapshot* findSnapshot(GameObject* object) {
@@ -1964,7 +2210,15 @@ namespace {
         return false;
     }
 
+    void watchRepeatable(GameObject* obj, PlayerObject* ghost) {
+        auto* effect=typeinfo_cast<EffectGameObject*>(obj);
+        if (!effect || !effect->m_isMultiActivate) return;
+        auto& contacts=buf.repeatable[ghost==buf.ghost1?0:1];
+        if (!vecContains(contacts,obj)) contacts.push_back(obj);
+    }
+
     void markSimUsedByGhost(GameObject* obj, PlayerObject* ghost) {
+        watchRepeatable(obj,ghost);
         uint8_t mask = (ghost == buf.ghost1) ? 1 : 2;
         for (auto& p : buf.simUsed) {
             if (p.first == obj) { p.second |= mask; return; }
@@ -1981,6 +2235,9 @@ namespace {
     }
 
     void markOrbUsedByGhost(GameObject* ring, PlayerObject* ghost) {
+        if (isOrbUsedByGhost(ring,ghost)) return;
+        watchRepeatable(ring,ghost);
+        if (!buf.paths[ghost == buf.ghost1 ? 0 : 1].append(ring)) buf.incomplete = true;
         uint8_t mask = (ghost == buf.ghost1) ? 1 : 2;
         for (auto& p : buf.orbsUsed) {
             if (p.first == ring) { p.second |= mask; return; }
@@ -2001,7 +2258,7 @@ namespace {
         buf.snapshots.clear();
         buf.simUsed.clear();
         buf.orbsUsed.clear();
-        buf.simDisabled.clear();
+        overrides.clear();
         buf.simEnabled.clear();
     }
 
@@ -2015,939 +2272,607 @@ namespace {
         if (ghost->m_collisionLogBottom->count() > 0) ghost->m_collisionLogBottom->removeAllObjects();
         if (ghost->m_collisionLogLeft->count() > 0) ghost->m_collisionLogLeft->removeAllObjects();
         if (ghost->m_collisionLogRight->count() > 0) ghost->m_collisionLogRight->removeAllObjects();
-        layer->checkCollisions(ghost, dt, false);
-    }
-
-    bool isFlying(PlayerObject* player) {
-        return player->m_isDart || player->m_isBird || player->m_isSwing || player->m_isShip;
-    }
-
-    void releaseAutoClicks(int maxDashHold) {
-        if (buf.auto1) {
-            if (buf.held1) {
-                buf.auto1 = false;
-                buf.autoHold1 = 0;
-            } else if (buf.ghost1) {
-                if (!buf.ghost1->m_isDashing || ++buf.autoHold1 >= maxDashHold) {
-                    buf.ghost1->releaseButton(PlayerButton::Jump);
-                    buf.auto1 = false;
-                    buf.autoHold1 = 0;
-                }
-            }
-        }
-        if (buf.auto2) {
-            if (buf.held2) {
-                buf.auto2 = false;
-                buf.autoHold2 = 0;
-            } else if (buf.ghost2) {
-                if (!buf.ghost2->m_isDashing || ++buf.autoHold2 >= maxDashHold) {
-                    buf.ghost2->releaseButton(PlayerButton::Jump);
-                    buf.auto2 = false;
-                    buf.autoHold2 = 0;
-                }
-            }
-        }
-    }
-
-    enum class SimEnd { Ok, StopSearch };
-
-    // -------------------------------------------------------------------------
-    // Core Ghost Simulation Engine (Strict Budgeted Hot Loop)
-    // -------------------------------------------------------------------------
-    int simulate(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool initialHeld,
-        int delay, bool down, int horizon, int releaseAfter, int stopAt, SimEnd* end) {
-        *end = SimEnd::Ok;
-        buf.lastSimTimedOut = false;
-        if (!buf.ghost1 || !p1) {
-            return horizon;
-        }
-        buf.simulating = true;
-        buf.ghostDied = false;
-        buf.ghostHitPortal = false;
-        buf.ghostSwitched = false;
-        buf.firstOrbTick = -1;
-        buf.lastOrbTick = -1;
-        buf.laterOrbTouched = false;
-        buf.orbUsedTick = -1;
-        buf.currentDelay = delay;
-        buf.g1IsRealP2 = (p1 == layer->m_player2);
-
-        bool second = dual && buf.ghost2 && p2;
-        buf.simSecond = second;
-        buf.haveRealRect = Buffer::ignoreTouching;
-        buf.haveStartRects = true;
-        buf.harmless.clear();
-        buf.realRect1 = p1->getObjectRect();
-        buf.realRect2 = second ? p2->getObjectRect() : buf.realRect1;
-
-        copyState(buf.ghost1, p1);
-        buf.ghost1->m_holdingButtons[static_cast<int>(PlayerButton::Jump)] = initialHeld;
-        if (second) {
-            copyState(buf.ghost2, p2);
-            buf.ghost2->m_holdingButtons[static_cast<int>(PlayerButton::Jump)] = initialHeld;
-        }
-        buf.held1 = buf.held2 = initialHeld;
-        buf.auto1 = buf.auto2 = false;
-        buf.autoAt1 = buf.autoAt2 = -1;
-        buf.autoHold1 = buf.autoHold2 = 0;
-
-        float dt = buf.tickLength;
-        if (!(dt > 0.05f && dt < 1.0f)) {
-            dt = TICK;
-        }
-
-        bool fly1 = isFlying(p1) && !(Buffer::ufoSmart && p1->m_isBird);
-        bool fly2 = second && isFlying(p2) && !(Buffer::ufoSmart && p2->m_isBird);
-        bool hasGroundPlayer = !fly1 || (second && !fly2);
-
-        bool spider1 = Buffer::spiderSmart && p1->m_isSpider;
-        bool spider2 = second && Buffer::spiderSmart && p2->m_isSpider;
-        bool ball1 = Buffer::ballSmart && p1->m_isBall;
-        bool ball2 = second && Buffer::ballSmart && p2->m_isBall;
-
-        int maxDashHold = holdEstimate();
-        int total = delay + horizon;
-        bool extendedForPortal = false;
-        int survived = 0;
-        int airTicks1 = 0, groundTicks1 = 0;
-        int airTicks2 = 0, groundTicks2 = 0;
-        bool landed1 = false, landed2 = !second;
-        int tick = 0;
-        bool died = false;
-        bool safe = false;
-
-        if (!scriptedMoves.empty()) {
-            resetScriptedForRun(buf.ghost1->getPositionX(), buf.ghost1->getPositionY());
-        }
-
-        for (; tick < total; ++tick) {
-            if ((tick & 7) == 7) {
-                if (clickHardOverTime() || (tick >= delay && clickOverTime())) {
-                    buf.lastSimTimedOut = true;
-                    break;
-                }
-            }
-
-            second = buf.simSecond;
-            if (!second) landed2 = true;
-            buf.simTick = tick;
-
-            double gx = buf.ghost1->getPositionX();
-            double gy = buf.ghost1->getPositionY();
-            if (!movers.empty()) {
-                placeMovers(tick + 1, gx, gy);
-            }
-            if (!scriptedMoves.empty()) {
-                fireScripted(buf.ghost1, buf.ghost2, second, tick);
-                placeScripted(gx, gy);
-            }
-
-            if (buf.autoAt1 >= 0 && tick >= buf.autoAt1) {
-                if (!buf.held1 && buf.ghost1->m_touchingRings && buf.ghost1->m_touchingRings->count() > 0) {
-                    buf.ghost1->pushButton(PlayerButton::Jump);
-                    buf.auto1 = true;
-                    buf.autoHold1 = 0;
-                }
-                buf.autoAt1 = -2;
-            }
-            if (second && buf.autoAt2 >= 0 && tick >= buf.autoAt2) {
-                if (!buf.held2 && buf.ghost2->m_touchingRings && buf.ghost2->m_touchingRings->count() > 0) {
-                    buf.ghost2->pushButton(PlayerButton::Jump);
-                    buf.auto2 = true;
-                    buf.autoHold2 = 0;
-                }
-                buf.autoAt2 = -2;
-            }
-
-            if (tick == delay && !buf.skipPress) {
-                pressGhost(buf.ghost1, down);
-                if (second) {
-                    pressGhost(buf.ghost2, down);
-                }
-            }
-            if (buf.retapAt >= 0) {
-                int t = tick - delay - buf.retapAt;
-                if (t == 0 || t == 1 || t == 5) {
-                    pressGhost(buf.ghost1, t == 1);
-                    if (second) {
-                        pressGhost(buf.ghost2, t == 1);
+        // Multi-activate pads, rings and portals may rearm after leaving.
+        // Ordinary single-use objects remain latched for the whole trial.
+        int lane = ghost == buf.ghost1 ? 0 : 1;
+        auto& contacts=buf.repeatable[lane];
+        if (!contacts.empty()) {
+            auto box = ghost->getObjectRect();
+            std::erase_if(contacts,[&](GameObject* obj) {
+                if (box.intersectsRect(obj->getObjectRect())) return false;
+                std::erase(buf.ignored[lane],obj);
+                for (auto* list : {&buf.orbsUsed,&buf.simUsed}) {
+                    for (auto& entry : *list) if (entry.first==obj) {
+                        entry.second=static_cast<uint8_t>(entry.second & ~(1u<<lane));
+                        break;
                     }
                 }
-            }
-            if (down && releaseAfter >= 0 && tick == delay + releaseAfter &&
-                (buf.ghost1->m_isDashing || (buf.ghostSwitched && (buf.ghost1->m_isDart || buf.ghost1->m_isShip)))) {
-                ++releaseAfter;
-            }
-            if (releaseAfter >= 0 && tick == delay + releaseAfter) {
-                pressGhost(buf.ghost1, !down);
-                if (second) {
-                    pressGhost(buf.ghost2, !down);
-                }
-            }
-
-            float stepDt = (tick == 0) ? dt * buf.firstStep : dt;
-            advanceGhost(buf.ghost1, stepDt);
-            if (second) {
-                advanceGhost(buf.ghost2, stepDt);
-            }
-            releaseAutoClicks(maxDashHold);
-            if (buf.ghostDied) {
-                died = true;
-                break;
-            }
-
-            checkGhost(layer, buf.ghost1, dt);
-            if (!buf.ghostDied && buf.simSecond) {
-                checkGhost(layer, buf.ghost2, dt);
-            }
-            if (buf.ghostDied) {
-                died = true;
-                break;
-            }
-            if (buf.ghostHitPortal) {
-                safe = tick >= delay;
-                break;
-            }
-            if (buf.ghostSwitched && !extendedForPortal && total - tick < st(26)) {
-                int addTicks = st(26) - (total - tick);
-                total += addTicks;
-                stopAt += addTicks;
-                extendedForPortal = true;
-            }
-            if (tick < delay) {
-                continue;
-            }
-            ++survived;
-            if (survived >= stopAt) {
-                break;
-            }
-            if (!hasGroundPlayer || buf.ghostSwitched) {
-                continue;
-            }
-
-            if (!fly1) {
-                if (buf.ghost1->m_isOnGround) {
-                    if (airTicks1 > 0 && buf.captureBase) {
-                        buf.baseTouchedDown = true;
-                    }
-                    if (spider1) {
-                        if (++groundTicks1 >= st(SPIDER_LAND)) landed1 = true;
-                    } else if (airTicks1 >= st(ball1 ? 2 : 6)) {
-                        if (++groundTicks1 > st(ball1 ? 8 : 2)) landed1 = true;
-                    }
-                } else {
-                    ++airTicks1;
-                    groundTicks1 = 0;
-                    landed1 = false;
-                }
-            } else if (survived >= st(42)) {
-                landed1 = true;
-            }
-
-            if (buf.simSecond) {
-                if (!fly2) {
-                    if (buf.ghost2->m_isOnGround) {
-                        if (spider2) {
-                            if (++groundTicks2 >= st(SPIDER_LAND)) landed2 = true;
-                        } else if (airTicks2 >= st(ball2 ? 2 : 6)) {
-                            if (++groundTicks2 > st(ball2 ? 8 : 2)) landed2 = true;
-                        }
-                    } else {
-                        ++airTicks2;
-                        groundTicks2 = 0;
-                        landed2 = false;
-                    }
-                } else if (survived >= st(42)) {
-                    landed2 = true;
-                }
-            }
-
-            if (landed1 && landed2) {
-                safe = true;
-                break;
-            }
+                return true;
+            });
         }
-
-        if (!scriptedObjects.empty()) {
-            restoreScriptedRunPositions();
+        // A teleport invalidates the source collision list. Query the
+        // destination in the same step without advancing player time twice.
+        for (int hop=0; hop<5; ++hop) {
+            buf.redirected = false;
+            layer->checkCollisions(ghost,dt,false);
+            if (!buf.redirected || buf.ghostDied || buf.incomplete) return;
         }
-        if (!movers.empty()) {
-            placeMovers(0);
-        }
-        if ((died || buf.ghostHitPortal) && tick < delay) {
-            *end = SimEnd::StopSearch;
-        }
-        restoreObjects();
-        buf.ghost1->stopAllActions();
-        buf.ghost1->stopParticles();
-        if (buf.ghost2) {
-            buf.ghost2->stopAllActions();
-            buf.ghost2->stopParticles();
-        }
-        buf.lastRunSwitched = buf.ghostSwitched;
-        buf.simulating = false;
-        return safe ? horizon : survived;
+        buf.incomplete = true;
     }
 
-    // -------------------------------------------------------------------------
-    // Multi-Timing Orbs, Two-Clicks-Ahead, and Per-Gamemode Scorers
-    // -------------------------------------------------------------------------
-    bool quickScore = false;
-
-    int simulateOrbs(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool initialHeld,
-        int delay, bool down, int horizon, int releaseAfter, int stopAt, SimEnd* end, bool fastSubCheck = false) {
-        buf.orbClick = Buffer::assumeOrbs;
-        buf.touchedOrb = false;
-        int first = simulate(layer, p1, p2, dual, initialHeld, delay, down, horizon, releaseAfter, stopAt, end);
-        if (fastSubCheck || quickScore || !Buffer::tryBothOrbs || !buf.touchedOrb || first >= stopAt || clickOverTime()) {
-            return first;
-        }
-        SimEnd firstEnd = *end;
-        buf.orbClick = !Buffer::assumeOrbs;
-        int second = simulate(layer, p1, p2, dual, initialHeld, delay, down, horizon, releaseAfter, stopAt, end);
-        buf.orbClick = Buffer::assumeOrbs;
-        if (firstEnd != SimEnd::StopSearch) {
-            *end = SimEnd::Ok;
-        }
-        int best = std::max(first, second);
-        if (Buffer::orbTiming && delay == 0 && best < stopAt && !clickOverTime()) {
-            for (int late : { 3, 6 }) {
-                if (clickOverTime()) break;
-                buf.orbClick = true;
-                buf.orbClickDelay = st(late);
-                SimEnd lateEnd;
-                int ret = simulate(layer, p1, p2, dual, initialHeld, delay, down, horizon, releaseAfter, stopAt, &lateEnd);
-                buf.orbClickDelay = 0;
-                buf.orbClick = Buffer::assumeOrbs;
-                best = std::max(best, ret);
-                if (best >= stopAt) break;
-            }
-        }
-        return best;
-    }
-
-    int fullWaveHorizon(bool mini) {
-        return st(mini ? (Buffer::waveHorizon - 14) : Buffer::waveHorizon);
-    }
-
-    int nextClickAt(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool initialHeld,
-        int delay, bool down, int horizon, int releaseAfter, int ret) {
-        if (!Buffer::nextClick || ret >= horizon || ret < st(32) || clickOverTime()) return -1;
-        int length = std::min(horizon, ret + st(38));
-        for (int margin : { 8, 18 }) {
-            int at = ret - st(margin);
-            if (at < st(24) || clickOverTime()) break;
-            buf.retapAt = at;
-            SimEnd e;
-            int r = simulate(layer, p1, p2, dual, initialHeld, delay, down, length, releaseAfter, length, &e);
-            buf.retapAt = -1;
-            if (r >= length) return at;
-        }
-        return -1;
-    }
-
-    int alignOrb(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool initialHeld,
-        int horizon, int releaseAfter, int maxDelay, int knownTouchTick, int knownLeaveTick, int* landed) {
-        if (clickOverTime()) return 0;
-        int window = std::min(st(Buffer::orbWindow), maxDelay);
-        SimEnd end;
-        buf.orbClick = false;
-        buf.orbAfterFirst = true;
-        struct Reset {
-            ~Reset() {
-                buf.orbClick = Buffer::assumeOrbs;
-                buf.orbAfterFirst = false;
-                buf.orbClickDelay = 0;
-                buf.ghostShiftX = 0.f;
-            }
-        } reset;
-
-        auto tryAt = [&](int k, bool* used) {
-            int best = -1;
-            *used = false;
-            for (int late : { 0, 4, 8 }) {
-                if (late > 0 && clickOverTime()) break;
-                buf.orbClickDelay = st(late);
-                int ret = simulate(layer, p1, p2, dual, initialHeld, k, true, horizon, releaseAfter, horizon, &end);
-                buf.orbClickDelay = 0;
-                if (late == 0) *used = (buf.orbUsedTick >= 0);
-                best = std::max(best, ret);
-                if (ret >= horizon || buf.orbUsedTick < 0 || !buf.laterOrbTouched || !Buffer::orbTiming ||
-                    end == SimEnd::StopSearch || clickOverTime()) {
-                    break;
-                }
-            }
-            return best;
-        };
-
-        int touch = knownTouchTick;
-        int leave = knownLeaveTick;
-        if (touch < 0) {
-            buf.skipPress = true;
-            buf.orbAfterFirst = false;
-            int probeLen = std::min(maxDelay, std::max(window, st(24))) + 2;
-            simulate(layer, p1, p2, dual, initialHeld, 0, true, probeLen, -1, probeLen, &end);
-            buf.skipPress = false;
-            buf.orbAfterFirst = true;
-            touch = buf.firstOrbTick;
-            leave = buf.lastOrbTick;
-        }
-        if (touch < 0 || touch > window || clickOverTime()) {
-            return 0;
-        }
-
-        bool nowUsed = false;
-        int now = tryAt(0, &nowUsed);
-        if (nowUsed && now >= horizon) {
-            return 0;
-        }
-
-        int from = nowUsed ? 1 : std::max(1, touch - 1);
-        int to = std::min(maxDelay, std::max(leave, touch + st(5)));
-        int safeStart = -1, safeEnd = -1;
-        int bestRet = -1, bestK = 0, bestAt = -1;
-
-        for (int k = from; k <= to && !clickOverTime(); ++k) {
-            bool used = false;
-            int ret = tryAt(k, &used);
-            if (end == SimEnd::StopSearch) break;
-            if (!used) {
-                if (safeStart >= 0) break;
-                continue;
-            }
-            if (ret >= horizon) {
-                if (safeStart < 0) safeStart = k;
-                safeEnd = k;
-            } else if (safeStart >= 0) {
-                break;
-            }
-            if (k + ret > bestAt) {
-                bestAt = k + ret;
-                bestRet = ret;
-                bestK = k;
-            }
-        }
-
-        if (safeStart >= 0) {
-            *landed = horizon;
-            return (safeStart + safeEnd) / 2;
-        }
-        if (nowUsed && now >= 0 && nextClickAt(layer, p1, p2, dual, initialHeld, 0, true, horizon, releaseAfter, now) >= 0) {
-            return 0;
-        }
-        if (bestK > 0 && bestAt >= std::max(now, 0) + st(nowUsed ? 28 : 12)) {
-            *landed = bestRet;
-            return bestK;
-        }
-        return 0;
-    }
-
-    int waveScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool initialHeld,
-        int delay, bool down, int horizon, int target, SimEnd* end) {
-        int ret = simulateOrbs(layer, p1, p2, dual, initialHeld, delay, down, horizon, -1, target, end);
-        if (ret >= target || *end == SimEnd::StopSearch || quickScore || clickOverTime()) {
-            return ret;
-        }
-        bool mini = (p1->m_isDart && p1->m_vehicleSize < 1.f) || (p2 && p2->m_isDart && p2->m_vehicleSize < 1.f);
-        int minTurn = st(mini ? 3 : 5);
-        for (int margin : { 4, 9 }) {
-            int turnAt = ret - st(margin);
-            if (turnAt < minTurn || clickOverTime()) break;
-            int length = std::min(horizon, turnAt + st(15));
-            SimEnd turnEnd;
-            int turned = simulateOrbs(layer, p1, p2, dual, initialHeld, delay, down, length, turnAt, length, &turnEnd, true);
-            if (turned >= length) return horizon;
-        }
-        return ret;
-    }
-
-    constexpr int ROBOT_HOLDS[] = { 3, 8, 15, 24, 36, 52 };
-    int robotUsedHold = -1;
-
-    int robotScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool initialHeld,
-        int delay, int horizon, int target, SimEnd* end) {
-        int usual = robotHold.pick(st(20), 50);
-        int best = simulateOrbs(layer, p1, p2, dual, initialHeld, delay, true, horizon, usual, target, end);
-        robotUsedHold = usual;
-        if (best >= target || *end == SimEnd::StopSearch || quickScore || clickOverTime()) {
-            return best;
-        }
-        int holds[std::size(ROBOT_HOLDS)];
-        std::copy(std::begin(ROBOT_HOLDS), std::end(ROBOT_HOLDS), holds);
-        std::stable_sort(std::begin(holds), std::end(holds), [&](int a, int b) {
-            return std::abs(st(a) - usual) < std::abs(st(b) - usual);
-        });
-        for (int hold : holds) {
-            if (std::abs(st(hold) - usual) < st(3)) continue;
-            if (clickOverTime()) break;
-            SimEnd e;
-            int ret = simulateOrbs(layer, p1, p2, dual, initialHeld, delay, true, horizon, st(hold), target, &e, true);
-            if (ret > best) {
-                best = ret;
-                robotUsedHold = st(hold);
-            }
-            if (best >= target) break;
-        }
-        return best;
-    }
-
-    int spiderScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool initialHeld,
-        int delay, int horizon, int releaseAfter, int target, SimEnd* end) {
-        int ret = simulateOrbs(layer, p1, p2, dual, initialHeld, delay, true, horizon, releaseAfter, target, end);
-        if (ret >= target || *end == SimEnd::StopSearch || quickScore || clickOverTime()) {
-            return ret;
-        }
-        for (int margin : { 4, 9 }) {
-            int at = ret - st(margin);
-            if (at < st(4) || clickOverTime()) break;
-            int length = std::min(horizon, at + st(15));
-            buf.retapAt = at;
-            SimEnd e;
-            int retapped = simulateOrbs(layer, p1, p2, dual, initialHeld, delay, true, length, releaseAfter, length, &e, true);
-            buf.retapAt = -1;
-            if (retapped >= length) return horizon;
-        }
-        return ret;
-    }
-
-    int shipScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool initialHeld,
-        int delay, bool down, int horizon, int target, SimEnd* end) {
-        int ret = simulateOrbs(layer, p1, p2, dual, initialHeld, delay, down, horizon, -1, target, end);
-        if (ret >= target || *end == SimEnd::StopSearch || quickScore || clickOverTime()) {
-            return ret;
-        }
-        for (int margin : { 6, 14 }) {
-            int turnAt = ret - st(margin);
-            if (turnAt < st(4) || clickOverTime()) break;
-            int length = std::min(horizon, turnAt + st(15));
-            SimEnd turnEnd;
-            int turned = simulateOrbs(layer, p1, p2, dual, initialHeld, delay, down, length, turnAt, length, &turnEnd, true);
-            if (turned >= length) return horizon;
-        }
-        return ret;
-    }
-
-    int ufoScore(PlayLayer* layer, PlayerObject* p1, PlayerObject* p2, bool dual, bool initialHeld,
-        int delay, int horizon, int releaseAfter, int target, SimEnd* end) {
-        int ret = simulateOrbs(layer, p1, p2, dual, initialHeld, delay, true, horizon, releaseAfter, target, end);
-        if (ret >= target || *end == SimEnd::StopSearch || quickScore || clickOverTime()) {
-            return ret;
-        }
-        for (int margin : { 5, 12 }) {
-            int at = ret - st(margin);
-            if (at < st(4) || clickOverTime()) break;
-            int length = std::min(horizon, at + st(18));
-            buf.retapAt = at;
-            SimEnd e;
-            int reflapped = simulateOrbs(layer, p1, p2, dual, initialHeld, delay, true, length, releaseAfter, length, &e, true);
-            buf.retapAt = -1;
-            if (reflapped >= length) return horizon;
-        }
-        return ret;
-    }
-
-    // -------------------------------------------------------------------------
-    // Coarse-to-Fine Search + Wave Margin + No-Hitch Resume
-    // -------------------------------------------------------------------------
-    constexpr int SAME_CRASH_TRIES = 3;
-    int searchFrom = 1;
-    int budgetCutK = 0;
-    bool resumeNow = false;
-    QueuedInput resumeEntry {};
-
-    bool sameCrash(int k, int ret, int base, int& streak) {
-        if (streak >= 0 && std::abs(k + ret - base) <= 1) {
-            ++streak;
-        } else {
-            streak = -1;
-        }
-        return streak >= SAME_CRASH_TRIES;
-    }
-
-    struct ScoreFn {
-        void* ctx;
-        int (*call)(void*, int, int, SimEnd*);
-        template <typename F>
-        ScoreFn(F& f)
-            : ctx(const_cast<void*>(static_cast<const void*>(&f))),
-              call([](void* c, int k, int t, SimEnd* e) -> int { return (*static_cast<F*>(c))(k, t, e); }) {}
-        int operator()(int k, int t, SimEnd* e) const { return call(ctx, k, t, e); }
+    // One forecast contains both lanes. The input mask is independent of the
+    // player update order, including when the two-player switch is enabled.
+    struct Forecast {
+        PlayLayer* layer = nullptr;
+        PlayerObject* players[2]{};
+        int mask = 1;
+        bool down = false;
+        int horizon = 0;
+        int early = 0;
+        int otherLane = -1;
+        EdgeQueue otherEdges{};
+        bool initial[2]{};
+        int nextPhysical = -1;  // absolute offset from the incoming edge
+        EdgeQueue const* sequence = nullptr;
+        int extension = 0;
     };
 
-    int searchFast(int horizon, int maxDelay, int base, int* landed,
-        ScoreFn const& score, double budget, bool needFull, bool applyMargin = false) {
-        budget = std::min(budget, searchBudget());
-        if (budget <= 0.03) return 0;
+    enum class Outcome { Clear, Death, Unknown, Timeout };
+    struct Trial {
+        Outcome outcome = Outcome::Unknown;
+        int ticks = 0;
+        GameObject* rings[2]{};
+        bool switched = false;
+        RingPath paths[2]{};
+        bool clear() const { return outcome == Outcome::Clear; }
+    };
 
-        auto start = std::chrono::steady_clock::now();
-        int target = needFull ? horizon : std::min(horizon, base + st(12));
-        budgetCutK = 0;
-        int streak = 0;
-        int prevTested = searchFrom - 1;
-
-        for (int k = searchFrom; k <= maxDelay;) {
-            if (clickOverTime() || std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count() >= budget) {
-                budgetCutK = k;
-                return 0;
-            }
-            SimEnd end;
-            int ret = score(k, target, &end);
-            if (end == SimEnd::StopSearch) return 0;
-            if (ret >= target) {
-                int bestK = k;
-                if (k - prevTested > 1 && !clickOverTime()) {
-                    SimEnd prevEnd;
-                    int prevRet = score(k - 1, target, &prevEnd);
-                    if (prevRet >= target) {
-                        bestK = k - 1;
-                        ret = prevRet;
-                    }
-                }
-                *landed = ret;
-                if (applyMargin && Buffer::waveMargin && bestK + 2 <= maxDelay && !clickOverTime()) {
-                    SimEnd e1, e2;
-                    if (score(bestK + 1, target, &e1) >= target && !clickOverTime() && score(bestK + 2, target, &e2) >= target) {
-                        return bestK + 1;
-                    }
-                }
-                return bestK;
-            }
-            if (sameCrash(k, ret, base, streak)) return 0;
-            prevTested = k;
-            int step = (k >= 2 && maxDelay >= 8) ? 2 : 1;
-            if (k < maxDelay && k + step > maxDelay) {
-                k = maxDelay;
-            } else {
-                k += step;
-            }
+    // All exits restore simulated objects, including early deaths and deadlines.
+    struct TrialScope {
+        TrialScope() {
+            buf.simulating = true;
+            buf.ghostDied = buf.ghostHitPortal = buf.ghostSwitched = false;
+            buf.transition = -1;
+            buf.orb[0] = buf.orb[1] = nullptr;
+            buf.paths[0].count = buf.paths[1].count = 0;
+            buf.redirected = false;
+            for (auto& v : buf.ignored) v.clear();
+            for (auto& v : buf.repeatable) v.clear();
+            ++stats.trials;
         }
-        return 0;
+        ~TrialScope() {
+            if (!scriptedObjects.empty()) restoreScriptedRunPositions();
+            if (!movers.empty()) placeMovers(0);
+            restoreObjects();
+            for (auto* g : {buf.ghost1, buf.ghost2}) {
+                if (g && (g == buf.ghost1 || buf.simSecond || buf.ghostSwitched)) {
+                    g->stopAllActions();
+                    g->stopParticles();
+                }
+            }
+            sweepGhostLayer();
+            buf.redirected = false;
+            buf.simulating = false;
+        }
+    };
+
+    bool continuous(PlayerObject* p) {
+        return p && (p->m_isShip || p->m_isDart || p->m_isDashing);
     }
 
-    int searchTwoPass(int horizon, int maxDelay, int base, int* landed,
-        ScoreFn const& score, bool needFull, bool applyMargin = false) {
-        quickScore = true;
-        int k = searchFast(horizon, maxDelay, base, landed, score, searchBudget() * 0.65, needFull, applyMargin);
-        quickScore = false;
-        if (k > 0) return k;
-        double left = searchBudget();
-        if (left < 0.14) return 0;
-        return searchFast(horizon, maxDelay, base, landed, score, left, needFull, applyMargin);
+    unsigned motionState(PlayerObject* g) {
+        return 1u + static_cast<unsigned>(kindOf(g)) + (g->m_isUpsideDown ? 16u:0u)
+            + (g->m_isGoingLeft ? 32u:0u) + (g->m_isSideways ? 64u:0u)
+            + (g->m_vehicleSize < 1.f ? 128u:0u) + (g->m_isDashing ? 256u:0u);
     }
 
-    // -------------------------------------------------------------------------
-    // Input Interception & Queue Delivery (Locked 4-Tick Max Buffer)
-    // -------------------------------------------------------------------------
-    bool intercept(GJBaseGameLayer* self, bool down, bool isPlayer1) {
-        ClickTimer timer;
-        auto* layer = GameManager::get()->m_playLayer;
-        if (!layer || layer->m_isPlatformer) {
-            return false;
+    Trial simulate(Forecast const& f, int delay, int hold) {
+        if (clickOverTime()) return {Outcome::Timeout};
+        TrialScope scope;
+        buf.simSecond = f.players[1] != nullptr;
+        buf.g1IsRealP2 = false;
+        buf.realRect1 = f.players[0]->getObjectRect();
+        buf.realRect2 = buf.simSecond ? f.players[1]->getObjectRect() : buf.realRect1;
+        buf.held1 = f.initial[0];
+        buf.held2 = f.initial[1];
+        buf.simTick = 0;
+        for (int i = 0; i < 2 && f.players[i]; ++i) {
+            auto* g = i ? buf.ghost2 : buf.ghost1;
+            copyState(g, f.players[i]);
+            g->m_isSecondPlayer = i != 0;
+            g->m_holdingButtons[static_cast<int>(PlayerButton::Jump)] = f.initial[i];
         }
-
-        int chIdx = isPlayer1 ? 0 : 1;
-        auto& ch = buf.chan[chIdx];
-
-        bool resuming = resumeNow;
-        searchFrom = resuming ? std::max(1, resumeEntry.from) : 1;
-        budgetCutK = 0;
-        struct SearchFromReset {
-            ~SearchFromReset() { searchFrom = 1; }
-        } searchFromReset;
-
-        if (!resuming) {
-            ch.realInput = down;
-            for (auto& q : ch.queue) {
-                q.resume = false;
-            }
-        }
-
-        bool twoPlayer = layer->m_level && layer->m_level->m_twoPlayerMode;
-        bool inDual = layer->m_gameState.m_isDualMode && layer->m_player2 != nullptr;
-
-        PlayerObject* p1 = self->m_player1;
-        PlayerObject* p2 = nullptr;
-        bool simDual = false;
-        int pIdx = 0;
-
-        if (inDual && twoPlayer) {
-            bool flip2P = GameManager::get()->getGameVariable("0010");
-            bool controlsP1 = flip2P ? !isPlayer1 : isPlayer1;
-            p1 = controlsP1 ? layer->m_player1 : layer->m_player2;
-            pIdx = controlsP1 ? 0 : 1;
-            simDual = false;
-        } else if (inDual && !twoPlayer) {
-            if (layer->m_player1 && layer->m_player1->m_controlsDisabled && !layer->m_player2->m_controlsDisabled) {
-                p1 = layer->m_player2;
-                pIdx = 1;
-                simDual = false;
-            } else {
-                p1 = layer->m_player1;
-                p2 = (layer->m_player2 && !layer->m_player2->m_controlsDisabled) ? layer->m_player2 : nullptr;
-                simDual = (p2 != nullptr);
-            }
-        }
-
-        if (!p1 || p1->m_isDead || p1->m_controlsDisabled) {
-            ch.resetPending();
-            ch.appliedInput = down;
-            return false;
-        }
-
-        if (!resuming && ch.queue.empty() && down == ch.appliedInput && (!down || ch.releaseShift == 0)) {
-            return false;
-        }
-
-        float midTick = 0.f;
-        if (Buffer::cbfSync && buf.inRealUpdate && std::abs(buf.tickDeltaCoord[pIdx]) > 0.01f && !resuming) {
-            midTick = std::clamp((travelCoord(p1) - buf.tickStartCoord[pIdx]) / buf.tickDeltaCoord[pIdx], 0.f, 0.999f);
-        }
-        buf.firstStep = std::clamp(1.f - midTick, 0.05f, 1.f);
-        struct FirstStepReset {
-            ~FirstStepReset() { buf.firstStep = 1.f; }
-        } firstStepReset;
-        int early = midTick > 0.f ? 1 : 0;
-
-        if (down && ch.queue.empty() && !resuming) {
-            ch.releaseShift = 0;
-        }
-
-        bool p1Wave = p1->m_isDart;
-        bool anyWave = p1Wave || (p2 && p2->m_isDart);
-        bool anyShip = p1->m_isShip || (p2 && p2->m_isShip);
-        bool mini = (p1Wave && p1->m_vehicleSize < 1.f) || (p2 && p2->m_isDart && p2->m_vehicleSize < 1.f);
-
-        int spamGap = st(anyShip && !anyWave ? Buffer::shipSpamGap : Buffer::spamGap);
-        if (!resuming) {
-            if (ch.sinceInput < spamGap) {
-                ++ch.rapid;
-            } else {
-                ch.rapid = 0;
-            }
-            ch.sinceInput = 0;
-        }
-
-        bool anyUfo = p1->m_isBird || (p2 && p2->m_isBird);
-        bool anyBall = p1->m_isBall || (p2 && p2->m_isBall);
-        bool anySwing = p1->m_isSwing || (p2 && p2->m_isSwing);
-        bool spamActive = (anyWave || anyShip || anyUfo || anyBall || anySwing) && ch.rapid >= SPAM_STREAK;
-
-        if (spamActive && !ch.queue.empty() && !resuming) {
-            for (size_t i = 0; i < ch.queue.size(); ++i) {
-                ch.queue[i].ticksLeft = static_cast<int>(i);
-                ch.queue[i].resume = false;
-            }
-            if (ch.queue.back().down != down) {
-                ch.queue.push_back({ static_cast<int>(ch.queue.size()), down });
-            }
-            ch.shift = 0;
-            return true;
-        }
-
-        if (!ch.queue.empty() && !resuming) {
-            int after = ch.queue.back().ticksLeft;
-            int minNext = (ch.queue.back().down != down) ? (after + 1) : after;
-            ch.queue.push_back({ std::max(ch.shift - early, minNext), down });
-            return true;
-        }
-
-        bool anyRobot = p1->m_isRobot || (p2 && p2->m_isRobot);
-        bool dashing = p1->m_isDashing || (p2 && p2->m_isDashing);
-        bool grounded = p1->m_isOnGround && (!p2 || p2->m_isOnGround);
-
-        bool checkStaircaseRelease = false;
-        if (!anyWave && !anyShip && !anyRobot && !dashing && !down) {
-            if (ch.releaseShift > 0) {
-                ch.shift = ch.releaseShift;
-                ch.releaseShift = 0;
-                ch.queue.push_back({ std::max(0, ch.shift - early), false });
-                return true;
-            }
-            if (!grounded && !spamActive) {
-                checkStaircaseRelease = true;
-            } else {
-                ch.appliedInput = false;
-                return false;
-            }
-        }
-
-        bool anyFlyer = isFlying(p1) || (p2 && isFlying(p2));
-        int horizon = st(anyFlyer ? 46 : Buffer::groundHorizon);
-        if (anyWave) {
-            horizon = fullWaveHorizon(mini);
-        }
-
-        int maxDelay = st(anyWave ? Buffer::ticksWave : Buffer::ticksAll);
-
-        if (spamActive) {
-            horizon = st(18);
-            maxDelay = std::min(maxDelay, st(3));
-        }
-        if (resuming) {
-            maxDelay -= resumeEntry.elapsed;
-            if (maxDelay < searchFrom) maxDelay = 0;
-        }
-        if (maxDelay <= 0) {
-            ch.appliedInput = down;
-            return false;
-        }
-
-        ScopedClickWorld clickWorld(layer, p1, maxDelay + horizon + st(26));
-
-        int releaseAfter = -1;
-        if (down && !anyWave && !anyShip) {
-            releaseAfter = anyRobot ? robotHold.pick(-1, 50) : holdEstimate();
-        }
-
-        bool initialHeld = ch.appliedInput;
-        SimEnd end;
-
-        if (checkStaircaseRelease) {
-            if (clickMs() >= Buffer::budgetMs * 0.5) {
-                ch.appliedInput = false;
-                return false;
-            }
-            int releaseHorizon = std::min(horizon, st(64));
-            int releaseNow = simulateOrbs(layer, p1, p2, simDual, true, 0, false, releaseHorizon, -1, releaseHorizon, &end, true);
-            if (releaseNow >= releaseHorizon || buf.lastSimTimedOut) {
-                ch.appliedInput = false;
-                return false;
-            }
-            int cap = std::min(maxDelay, st(4));
-            for (int k = 1; k <= cap && !clickOverTime(); ++k) {
-                SimEnd e;
-                int holdMore = simulateOrbs(layer, p1, p2, simDual, true, k, false, releaseHorizon, -1, releaseHorizon, &e, true);
-                if (e == SimEnd::StopSearch) break;
-                if (holdMore >= releaseHorizon) {
-                    ch.shift = k;
-                    ch.queue.push_back({ std::max(0, k - early), false });
-                    return true;
-                }
-            }
-            ch.appliedInput = false;
-            return false;
-        }
-
-        bool cubeStyleWave = anyWave;
-        bool robotPress = down && anyRobot && !anyWave && Buffer::robotSmart;
-        bool robotRelease = !down && anyRobot && !anyWave && !anyShip && Buffer::robotSmart;
-        bool anySpider = p1->m_isSpider || (p2 && p2->m_isSpider);
-        bool spiderPress = down && anySpider && !anyWave && !robotPress && Buffer::spiderSmart;
-        bool ufoPress = down && (anyUfo || anySwing) && !anyWave && !anyShip;
-        bool shipInput = anyShip && !anyWave;
-        bool groundPress = down && !anyFlyer && !anyRobot && !anySpider && !anyWave;
-
-        quickScore = true;
-        buf.captureBase = true;
-        buf.baseTouchedDown = false;
-        int base = cubeStyleWave ? waveScore(layer, p1, p2, simDual, initialHeld, 0, down, horizon, horizon, &end)
-                 : robotPress    ? robotScore(layer, p1, p2, simDual, initialHeld, 0, horizon, horizon, &end)
-                 : spiderPress   ? spiderScore(layer, p1, p2, simDual, initialHeld, 0, horizon, releaseAfter, horizon, &end)
-                 : ufoPress      ? ufoScore(layer, p1, p2, simDual, initialHeld, 0, horizon, releaseAfter, horizon, &end)
-                 : shipInput     ? shipScore(layer, p1, p2, simDual, initialHeld, 0, down, horizon, horizon, &end)
-                                 : simulateOrbs(layer, p1, p2, simDual, initialHeld, 0, down, horizon, releaseAfter, horizon, &end);
-        quickScore = spamActive;
-        struct QuickReset { ~QuickReset() { quickScore = false; } } quickReset;
-
-        bool baseTimedOut = buf.lastSimTimedOut;
-        bool baseSwitched = buf.lastRunSwitched;
-        int baseFirstOrb = buf.firstOrbTick;
-        int baseLastOrb = buf.lastOrbTick;
-        int baseOrbUsed = buf.orbUsedTick;
-        buf.captureBase = false;
-
-        int orbWin = std::min(st(Buffer::orbWindow), maxDelay);
-        bool orbAheadNotUsedAt0 = (baseFirstOrb > 0 && baseFirstOrb <= orbWin && baseOrbUsed != 0);
-
-        if ((base >= horizon || (baseTimedOut && base >= st(32))) && !orbAheadNotUsedAt0) {
-            ch.appliedInput = down;
-            return false;
-        }
-
-        if (down && !anyWave && !anyShip && !spamActive && Buffer::orbAlign && !resuming && !clickOverTime()) {
-            if (orbAheadNotUsedAt0 || (!grounded && (baseFirstOrb >= 0 || ufoPress || spiderPress || robotPress))) {
-                int orbLanded = 0;
-                int k = alignOrb(layer, p1, p2, simDual, initialHeld, horizon, releaseAfter, maxDelay,
-                    baseFirstOrb, baseLastOrb, &orbLanded);
-                if (k > 0) {
-                    ch.shift = k;
-                    ch.queue.push_back({ std::max(0, k - early), down });
-                    return true;
-                }
-            }
-        }
-
-        if (base >= horizon || (baseTimedOut && base >= st(32))) {
-            ch.appliedInput = down;
-            return false;
-        }
-
-        if (baseSwitched && !cubeStyleWave && !shipInput && !spamActive && end != SimEnd::StopSearch && !clickOverTime()) {
-            if (nextClickAt(layer, p1, p2, simDual, initialHeld, 0, down, horizon, releaseAfter, base) >= 0) {
-                ch.appliedInput = down;
-                return false;
-            }
-        }
-
-        if (groundPress && Buffer::lateCrash > 0 && base >= st(Buffer::lateCrash) && buf.baseTouchedDown) {
-            ch.appliedInput = down;
-            return false;
-        }
-
-        auto scoreAt = [&](int k, int target, SimEnd* e) {
-            return cubeStyleWave ? waveScore(layer, p1, p2, simDual, initialHeld, k, down, horizon, target, e)
-                 : robotPress    ? robotScore(layer, p1, p2, simDual, initialHeld, k, horizon, target, e)
-                 : spiderPress   ? spiderScore(layer, p1, p2, simDual, initialHeld, k, horizon, releaseAfter, target, e)
-                 : ufoPress      ? ufoScore(layer, p1, p2, simDual, initialHeld, k, horizon, releaseAfter, target, e)
-                 : shipInput     ? shipScore(layer, p1, p2, simDual, initialHeld, k, down, horizon, target, e)
-                                 : simulateOrbs(layer, p1, p2, simDual, initialHeld, k, down, horizon, releaseAfter, target, e);
+        if (!scriptedMoves.empty())
+            resetScriptedForRun(buf.ghost1->getPositionX(), buf.ghost1->getPositionY());
+        int other = 0, pending = 0;
+        int limit = f.horizon;
+        float dt = buf.tickLength;
+        if (!(dt > 0.05f && dt < 1.f)) dt = TICK;
+        auto finish = [&](Outcome result, int ticks) {
+            stats.steps += ticks;
+            return Trial{result,ticks,{buf.orb[0],buf.orb[1]},buf.ghostSwitched,
+                         {buf.paths[0],buf.paths[1]}};
         };
-
-        bool needFull = (groundPress || robotPress || robotRelease || ufoPress);
-        int landed = 0;
-        int saved = 0;
-
-        if (spamActive) {
-            saved = searchFast(horizon, maxDelay, base, &landed, scoreAt, searchBudget(), false);
-        } else {
-            saved = searchTwoPass(horizon, maxDelay, base, &landed, scoreAt, needFull, cubeStyleWave);
+        auto input = [&](bool value) {
+            if (f.mask & 1) pressGhost(buf.ghost1, value);
+            if (buf.simSecond && (f.mask & 2)) pressGhost(buf.ghost2, value);
+        };
+        // The endpoint is measured from now, not from the delayed button.
+        // Otherwise identical trajectories would get different scores.
+        unsigned before = motionState(buf.ghost1) |
+            (buf.simSecond ? (motionState(buf.ghost2) << 12) : 0u);
+        bool const moving = !movers.empty(), scripted = !scriptedMoves.empty();
+        for (int tick = 0; tick < limit; ++tick) {
+            if ((tick & 3) == 0 && clickHardOverTime()) return finish(Outcome::Timeout,tick);
+            buf.simTick = tick;
+            bool second = buf.simSecond;
+            if (moving || scripted) {
+                double x = buf.ghost1->getPositionX(), y = buf.ghost1->getPositionY();
+                if (moving) placeMovers(tick+1, x, y);
+                if (scripted) {
+                    fireScripted(buf.ghost1, buf.ghost2, second, tick);
+                    if (buf.incomplete) return finish(Outcome::Unknown, tick);
+                    placeScripted(x, y);
+                }
+            }
+            if (f.otherLane >= 0 && other < f.otherEdges.count &&
+                f.otherEdges.entries[other].ticksLeft + f.early == tick) {
+                if (!second) return finish(Outcome::Unknown,tick);
+                pressGhost(f.otherLane ? buf.ghost2 : buf.ghost1, f.otherEdges.entries[other++].down);
+            }
+            if (f.sequence) {
+                if (pending < f.sequence->count && tick == f.sequence->entries[pending].ticksLeft + f.early)
+                    input(f.sequence->entries[pending++].down);
+            } else {
+                if (tick == delay) input(f.down);
+                if (f.nextPhysical >= 0) {
+                    // The next human edge is measured from now, not shifted
+                    // along with this candidate. Never send this edge live.
+                    if (tick == f.nextPhysical) input(!f.down);
+                } else if (hold > 0 && tick == delay + hold) {
+                    bool sustaining = ((f.mask & 1) && continuous(buf.ghost1)) ||
+                        (second && (f.mask & 2) && continuous(buf.ghost2));
+                    if (!sustaining) input(false);
+                }
+            }
+            float step = tick == 0 ? dt * buf.firstStep : dt;
+            advanceGhost(buf.ghost1, step);
+            if (second && !buf.ghostDied) advanceGhost(buf.ghost2, step);
+            if (!buf.ghostDied) checkGhost(f.layer, buf.ghost1, step);
+            if (second && buf.simSecond && !buf.ghostDied) checkGhost(f.layer, buf.ghost2, step);
+            if (buf.incomplete || buf.ghostHitPortal) return finish(Outcome::Unknown,tick);
+            if (buf.ghostDied || buf.ghost1->m_isDead || (buf.simSecond && buf.ghost2->m_isDead))
+                return finish(Outcome::Death,tick);
+            unsigned after = motionState(buf.ghost1) |
+                (buf.simSecond ? (motionState(buf.ghost2) << 12) : 0u);
+            if (buf.transition == tick || before != after) {
+                int afterChange = st(72);
+                limit = std::min(f.horizon + f.extension,std::max(limit,tick+1+afterChange));
+            }
+            before=after;
         }
+        return finish(Outcome::Clear,limit);
+    }
 
-        int resumes = resuming ? resumeEntry.resumes : 0;
-        auto now = std::chrono::steady_clock::now();
-        bool canResume = std::chrono::duration<double, std::milli>(now - lastResumeTime).count() >= 16.0;
-
-        if (saved <= 0 && Buffer::noHitch && !spamActive && canResume && budgetCutK > 0 && budgetCutK <= maxDelay && resumes < MAX_RESUMES) {
-            lastResumeTime = now;
-            QueuedInput next {
-                std::max(0, 1 - early), down, true,
-                budgetCutK, (resuming ? resumeEntry.elapsed : 0) + 1, resumes + 1
-            };
-            ch.shift = 1;
-            ch.queue.push_back(next);
-            return true;
+    // Preserve the sequence of ring activations observed on the original path.
+    // Both lanes matter even if only one receives this edge.
+    bool preserves(Trial const& now, Trial const& delayed) {
+        for (int i = 0; i < 2; ++i) {
+            if (now.rings[i] && now.rings[i] != delayed.rings[i]) return false;
+            if (!delayed.paths[i].startsWith(now.paths[i])) return false;
         }
-
-        if (saved <= 0) {
-            ch.appliedInput = down;
-            return false;
-        }
-
-        ch.shift = saved;
-        ch.queue.push_back({ std::max(0, saved - early), down });
         return true;
     }
 
-    void resumeClick(PlayLayer* layer, int chIdx, QueuedInput const& q) {
-        ClickTimer resumeTimer;
-        resumeNow = true;
-        resumeEntry = q;
-        bool held = intercept(layer, q.down, chIdx == 0);
-        resumeNow = false;
-        sweepGhostLayer();
-        if (!held) {
-            sendButton(layer, chIdx, q.down);
+    // Prefer the first safe window. For a continuous mode use its interior if
+    // three consecutive points succeeded. Avoid another run just to break ties.
+    template <typename Run>
+    int chooseDelay(int maxDelay, int hold, int alternate, bool center, Run&& run) {
+        auto now = run(0,hold);
+        if (now.outcome != Outcome::Death) return 0;
+        int best = 0;
+        int consecutive = 0;
+        Trial altNow{};
+        bool compared = false;
+        for (int k = 1; k <= maxDelay; ++k) {
+            auto result = run(k,hold);
+            if (result.outcome == Outcome::Timeout) break;
+            if (result.outcome == Outcome::Unknown) {
+                if (best) break;
+                continue;
+            }
+            if (result.outcome == Outcome::Death && result.ticks < k) {
+                ++stats.earlyDeaths;
+                break;
+            }
+            if (!result.clear() || !preserves(now,result)) {
+                if (best) break;
+                continue;
+            }
+            if (alternate != hold) {
+                if (!compared) {
+                    altNow = run(0,alternate);
+                    if (altNow.outcome != Outcome::Death) return 0;
+                    compared = true;
+                }
+                auto other = run(k,alternate);
+                if (other.outcome == Outcome::Timeout || other.outcome == Outcome::Unknown) break;
+                if (!other.clear() || !preserves(altNow,other)) {
+                    if (best) break;
+                    continue;
+                }
+            }
+            if (!best) best = k;
+            if (!center) break;
+            if (++consecutive == 3) { best = k-1; break; }
         }
+        return best;
+    }
+
+    // Edges are measured from the physical click. A future release or press
+    // is only a hypothesis. Never enqueue it. The two lanes share each trial.
+    template<class Evaluate>
+    int uncertainTiming(int maxDelay, int period, bool dual, bool center, bool familiar, Evaluate&& eval,
+                        bool mixed=false) {
+        constexpr int limit = FIXED_BUFFER_TICKS;
+        Trial coast[limit+1]{};
+        auto known = [](Trial const& t) { return t.clear() || t.outcome==Outcome::Death; };
+        auto next = [&](int k,int edge) {
+            auto const& c=coast[k];
+            // A later input cannot undo an earlier collision.
+            if (c.outcome==Outcome::Death && c.ticks<edge) return c;
+            return eval(k,edge);
+        };
+        coast[0]=eval(0,-1);
+        if (coast[0].outcome!=Outcome::Death) return 0;
+        int first=coast[0].ticks;
+        auto beat=period>0?next(0,period):coast[0];
+        if (beat.outcome!=Outcome::Death) return 0;
+        bool eligible[limit+1]{};
+        int last=0, direct=0, score=0, width=0, latest=first;
+        for (int k=1;k<=maxDelay;++k) {
+            coast[k]=eval(k,-1);
+            auto const& c=coast[k];
+            if (!known(c)) return 0;
+            if (c.outcome==Outcome::Death && c.ticks<k) break;
+            auto t=period>0?next(k,period):c;
+            if (!known(t)) return 0;
+            last=k;
+            latest=std::max(latest,c.ticks);
+            if (width && (!c.clear() || !preserves(coast[0],c))) break;
+            if (t.ticks<beat.ticks || c.ticks<first || !preserves(beat,t) || !preserves(coast[0],c)) continue;
+            eligible[k]=true;
+            int weight=2*int(t.clear())+int(c.clear());
+            if (weight>score) { score=weight; direct=k; }
+            if (score==3) {
+                if (period>0 || !center) break;
+                if (!c.clear()) break;
+                if (++width==3) { direct=k-1; break; }
+            }
+        }
+        if (direct) {
+            auto compatible=[&](int edge) {
+                if (edge<=0 || edge==period || edge>first) return true;
+                auto base=next(0,edge);
+                if (base.outcome==Outcome::Death) return true;
+                if (!base.clear() || edge<=direct) return false;
+                auto t=next(direct,edge);
+                return t.clear() && preserves(base,t);
+            };
+            // In mixed duals two different responses must survive the same
+            // input. Check every follow-up beyond the queue window, including
+            // on a first attempt. Strict mode also covers the fastest reversals.
+            int start=strictRhythm ? 1 : FIXED_BUFFER_TICKS+1;
+            int end=std::min(first,st(40));
+            if (strictRhythm || mixed) {
+                for (int edge=start;edge<=end;++edge) if (!compatible(edge)) return 0;
+            }
+            if (period<0) return direct;
+            // Probe neighboring beats. Test wider changes when the sustained
+            // path alone works or a location overrides the recent cadence.
+            int delta=std::max(3,period/4);
+            int radius=familiar?std::min(st(36),std::max(period,first-period)):
+                score==1?std::max(delta,st(8)):delta;
+            for (int j=1;j<=radius;++j) {
+                if (!familiar && j>(score==1?4:2) && j!=delta && j!=radius) continue;
+                for (int edge : {period-j,period+j}) {
+                    if ((strictRhythm || mixed) && edge>=start && edge<=end) continue;
+                    if (!compatible(edge)) return 0;
+                }
+            }
+            return direct;
+        }
+        if (!last || EXTRA_PROBES==0) return 0;
+        // A failed cadence and failed sustained path can still hide a common
+        // window. Search near the forecast first, then across larger changes.
+        int lo=std::max(2,st(5)), hi=std::min(latest,st(dual?32:40));
+        if (familiar) {
+            lo=std::max(lo,period-2);
+            hi=std::min(hi,period+2);
+        }
+        if (hi<lo) return 0;
+        int pivot=std::clamp(period>0?period:st(14),lo,hi);
+        int probes=0;
+        // Do not launch a large speculative search on an expensive level
+        // if the first few paths have already consumed most of the budget.
+        if (clickMs() >= Buffer::budgetMs * .60) return 0;
+        int const budget=EXTRA_PROBES;
+        auto tryEdge=[&](int edge) {
+            if (edge<lo || edge>hi || edge==period) return 0;
+            for (int k=1;k<=last && k<edge;++k) {
+                if (!eligible[k] || coast[k].ticks<edge) continue;
+                if (++probes>budget) return -1;
+                if ((probes&7)==0 && clickMs()>=Buffer::budgetMs*.75) return -1;
+                auto t=next(k,edge);
+                if (!known(t)) return -1;
+                if (!t.clear()) continue;
+                auto original=next(0,edge);
+                if (original.outcome!=Outcome::Death) return -1;
+                if (!preserves(original,t)) continue;
+                // Reject a speculative rescue when a different next edge
+                // would already keep the original input alive.
+                int guardLo=strictRhythm?1:std::max(2,st(5));
+                int guardHi=std::min(first,st(strictRhythm || mixed || !dual ? 40 : 32));
+                for (int at=guardLo;at<=guardHi;++at) {
+                    if (at==edge || at==period) continue;
+                    if (next(0,at).outcome!=Outcome::Death) return -1;
+                }
+                ++stats.extraChoices;
+                return k;
+            }
+            return 0;
+        };
+        for (int n=0;n<=std::max(pivot-lo,hi-pivot);++n) {
+            int k=tryEdge(pivot-n);
+            if (!k && n) k=tryEdge(pivot+n);
+            if (k) return std::max(0,k);
+        }
+        return 0;
+    }
+
+    void refineSequence(Forecast f, EdgeQueue& plan) {
+        auto evaluate = [&](EdgeQueue const& candidate) {
+            buf.incomplete = false;
+            f.sequence = &candidate;
+            auto result = simulate(f,0,-1);
+            if (result.outcome == Outcome::Timeout) ++stats.timeouts;
+            if (result.outcome == Outcome::Unknown) ++stats.unsupported;
+            return result;
+        };
+        auto original = evaluate(plan);
+        if (original.outcome != Outcome::Death) return;
+        // At most C(5,2) = 10 distinct schedules. Prefer preserving prior
+        // decisions and the spacing of real edges. Entries stay in FIFO order.
+        struct Candidate { EdgeQueue q; int cost; };
+        std::array<Candidate,10> choices{};
+        int count = 0;
+        for (unsigned mask=1;mask<32;++mask) {
+            int j=0, cost=0;
+            auto q=plan;
+            for (int t=0;t<=FIXED_BUFFER_TICKS;++t) {
+                if (!(mask & (1u<<t))) continue;
+                if (j>=plan.count || q.entries[j].elapsed+t>FIXED_BUFFER_TICKS) { j=-1; break; }
+                cost += (j==plan.count-1?1:3)*std::abs(q.entries[j].ticksLeft-t);
+                q.entries[j++].ticksLeft=t;
+            }
+            if (j!=plan.count || !cost) continue;
+            int insert = count++;
+            while (insert && choices[insert-1].cost>cost) {
+                choices[insert]=choices[insert-1];
+                --insert;
+            }
+            choices[insert]={q,cost};
+        }
+        for (int i=0;i<count && !clickOverTime();++i) {
+            auto trial=evaluate(choices[i].q);
+            if (trial.clear() && preserves(original,trial) && !clickHardOverTime()) {
+                plan=choices[i].q;
+                ++stats.replans;
+                return;
+            }
+        }
+    }
+
+    bool intercept(PlayLayer* layer, bool down, bool isPlayer1) {
+        ClickTimer timer;
+        ++stats.inputs;
+        buf.incomplete = false;
+        int idx = isPlayer1 ? 0 : 1;
+        auto& ch = buf.chan[idx];
+        ch.realInput = down;
+        closeObservation();
+        auto forward = [&]() {
+            ch.appliedInput = down;
+            ch.shift = 0;
+            return false;
+        };
+        auto* controlled = controlledPlayer(layer, isPlayer1);
+        auto* first = layer->m_player1;
+        bool dual = layer->m_gameState.m_isDualMode && layer->m_player2;
+        auto* second = dual ? layer->m_player2 : nullptr;
+        bool independent = dual && layer->m_level && layer->m_level->m_twoPlayerMode;
+        if (!first || !controlled || first->m_isDead || controlled->m_isDead ||
+            controlled->m_controlsDisabled || controlled->m_isLocked) {
+            ch.resetPending();
+            return forward();
+        }
+        if (ch.queue.empty() && ch.appliedInput == down) return false;
+
+        int lane = controlled == second ? 1 : 0;
+        float fraction = 0.f;
+        if (Buffer::cbfSync && buf.updatingPlayer == lane && std::abs(buf.tickDeltaCoord[lane]) > 0.01f) {
+            fraction = std::clamp((travelCoord(controlled)-buf.tickStartCoord[lane]) /
+                                  buf.tickDeltaCoord[lane], 0.f, 0.999f);
+        }
+        buf.firstStep = std::clamp(1.f - fraction, 0.05f, 1.f);
+        struct ResetStep { ~ResetStep() { buf.firstStep = 1.f; } } resetStep;
+        int early = fraction > 0.f ? 1 : 0;
+        int gap = st(controlled->m_isShip ? 6 : 18);
+        ch.rapid = ch.sinceInput < gap ? std::min(SPAM_STREAK,ch.rapid+1) : 0;
+        ch.sinceInput = 0;
+        bool rapid = ch.rapid >= SPAM_STREAK;
+        Forecast f;
+        f.layer = layer;
+        f.players[0] = first;
+        f.players[1] = second;
+        f.initial[0] = gameHolds(first);
+        f.initial[1] = gameHolds(second);
+        f.down = down;
+        f.early = early;
+        f.mask = independent ? 1 << lane : 3;
+        if (independent) {
+            f.otherLane = 1 - lane;
+            f.otherEdges = buf.chan[1-idx].queue;
+        }
+        auto* peer = !independent && dual ? (lane ? first : second) : nullptr;
+        bool flying = continuous(controlled) || continuous(peer);
+        bool robot = controlled->m_isRobot || (peer && peer->m_isRobot);
+        bool mixed = peer && kindOf(peer) != kindOf(controlled);
+        bool pulse = controlled->m_isBird || controlled->m_isSwing ||
+                     (peer && (peer->m_isBird || peer->m_isSwing));
+        auto queue = [&](int k) {
+            ch.shift = k;
+            ch.queue.append(std::max(0,k-early),down);
+            ++stats.deferred;
+            return true;
+        };
+        // Releases are tested even on the ground. A delayed press never
+        // implies a delayed release if the player has entered a different mode.
+        int maxDelay = std::min(FIXED_BUFFER_TICKS, st(FIXED_BUFFER_TICKS));
+        bool fast = rapid && (flying || pulse || controlled->m_isBall);
+        bool wave = controlled->m_isDart || (peer && peer->m_isDart);
+        f.horizon = st(fast ? 36 : mixed || wave ? 64 : flying || pulse ? 56 : 110);
+        f.extension = st(72);
+        // When a second physical edge arrives before the first is sent, test
+        // those two *actual* inputs together. Never borrow extra delay.
+        if (!ch.queue.empty()) {
+            EdgeQueue proposed = ch.queue;
+            int offset = rapid ? 0 : ch.shift-early;
+            if (!proposed.append(offset,down)) {
+                auto oldest = ch.queue.pop();
+                ch.queue.append(offset,down);
+                ++stats.overflows;
+                if (oldest.down != ch.appliedInput) sendButton(layer,idx,oldest.down);
+                return true;
+            }
+            if (proposed.count > ch.queue.count && proposed.count <= 4) {
+                ScopedClickWorld world(layer,first,f.horizon+f.extension);
+                if (!buf.incomplete) refineSequence(f,proposed);
+            }
+            ch.queue = proposed;
+            return true;
+        }
+        unsigned mode = static_cast<unsigned>(kindOf(controlled));
+        auto& observed = down ? ch.holds[mode] : ch.gaps[mode];
+        bool current=ch.rhythm.start==tickCount && (ch.rhythm.pending.route&1u)==unsigned(down);
+        int period = current && ch.rhythm.forecast>0 ? ch.rhythm.forecast : observed.cadence(tickCount);
+        if (period > 0 && st(period) < f.horizon && !controlled->m_isDashing) {
+            f.nextPhysical = st(period);
+            maxDelay = std::min(maxDelay,f.nextPhysical-1);
+            ++stats.cadenceUses;
+            if (current && ch.rhythm.forecast>0) {
+                if (ch.rhythm.familiar) ++stats.routeUses;
+                else ++stats.motifUses;
+            }
+        }
+        int hold = -1, alternate = -1;
+        if (down && !flying && f.nextPhysical < 0) {
+            auto& history = ch.holds[static_cast<unsigned>(kindOf(controlled))];
+            hold = st(history.median(robot ? 20 : pulse ? 7 : 12));
+            alternate = hold;
+            if (robot || mixed) alternate = hold <= st(10) ? st(20) : st(6);
+        }
+        if (maxDelay < 1) return forward();
+        ScopedClickWorld world(layer,first,f.horizon+f.extension);
+        if (buf.incomplete) { ++stats.unsupported; return forward(); }
+        auto run = [&](int k, int duration) {
+            buf.incomplete = false;
+            auto result = simulate(f,k,duration);
+            if (result.outcome == Outcome::Timeout) ++stats.timeouts;
+            if (result.outcome == Outcome::Unknown) ++stats.unsupported;
+            return result;
+        };
+        int k = 0;
+        if (f.nextPhysical>0 || (dual && !controlled->m_isDashing && !(peer && peer->m_isDashing))) {
+            int expected = f.nextPhysical;
+            Trial original{};
+            auto testTiming=[&](int offset,int edge) {
+                f.nextPhysical=edge;
+                auto result=run(offset,-1);
+                if (!offset && edge<0) original=result;
+                return result;
+            };
+            k=uncertainTiming(maxDelay,expected,dual,flying && !fast,
+                              current && ch.rhythm.familiar,testTiming,dual && kindOf(first)!=kindOf(second));
+            // Even in a mixed ground dual, a short tap may already be safe.
+            // Check it against the same physical release for both players.
+            if (!strictRhythm && k && hold>0 && (!mixed || hold<=FIXED_BUFFER_TICKS ||
+                alternate<=FIXED_BUFFER_TICKS || hold>st(40) || alternate>st(40))) {
+                for (int edge : {hold,alternate}) {
+                    if (edge<=original.ticks) {
+                        auto base=testTiming(0,edge);
+                        if (base.outcome!=Outcome::Death) {
+                            if (!base.clear() || edge<=k) { k=0; break; }
+                            auto tap=testTiming(k,edge);
+                            if (!tap.clear() || !preserves(base,tap)) { k=0; break; }
+                        }
+                    }
+                    if (hold==alternate) break;
+                }
+            }
+        } else {
+            Trial primary{}, secondary{};
+            auto observe = [&](int offset,int duration) {
+                auto t=run(offset,duration);
+                if (!offset) {
+                    if (duration==hold) primary=t;
+                    else secondary=t;
+                }
+                return t;
+            };
+            k = chooseDelay(maxDelay,hold,alternate,flying && !fast,observe);
+            // A player may hold through a switch even without recent history.
+            // Compare each proposed hold against the corresponding immediate
+            // path. In particular a safe tap cannot be traded for a safe hold.
+            if (hold>0 && (primary.outcome==Outcome::Death || primary.clear()) &&
+                (primary.ticks>=hold || (k>0 && primary.ticks+k>=hold))) {
+                auto acceptable=[](Trial const& base,Trial const& candidate) {
+                    if (!base.clear() && base.outcome!=Outcome::Death) return false;
+                    return preserves(base,candidate) && (candidate.clear() ||
+                        (base.outcome==Outcome::Death && candidate.outcome==Outcome::Death &&
+                         candidate.ticks>=base.ticks));
+                };
+                auto sustained=run(0,-1);
+                if (sustained.clear()) {
+                    if (k && !acceptable(sustained,run(k,-1))) k=0;
+                } else if (sustained.outcome!=Outcome::Death) {
+                    k=0;
+                } else {
+                    int fallback=k;
+                    if (k) {
+                        auto held=run(k,-1);
+                        if (!acceptable(sustained,held)) fallback=0;
+                        if (!held.clear() || !fallback) k=0;
+                    }
+                    if (!k) {
+                        if (alternate!=hold && secondary.outcome==Outcome::Unknown)
+                            secondary=run(0,alternate);
+                        for (int d=1;d<=maxDelay && !clickOverTime();++d) {
+                            auto held=run(d,-1);
+                            if (!held.clear() || !preserves(sustained,held)) continue;
+                            if (!acceptable(primary,run(d,hold))) continue;
+                            if (alternate!=hold && !acceptable(secondary,run(d,alternate))) continue;
+                            k=d;
+                            break;
+                        }
+                        if (!k) k=fallback;
+                    }
+                }
+            }
+        }
+        if (!k || clickHardOverTime()) return forward();
+        observeUntil = tickCount + f.horizon + 1;
+        return queue(k);
     }
 
     void deliverChannel(PlayLayer* layer, int chIdx) {
@@ -2961,38 +2886,13 @@ namespace {
         if (ch.queue.empty()) {
             if (ch.appliedInput != ch.realInput) {
                 sendButton(layer, chIdx, ch.realInput);
-            } else if (ch.appliedInput && ch.releaseShift > 0) {
-                if (++ch.holdTicksAfterPress > ch.releaseShift + st(8)) {
-                    ch.releaseShift = 0;
-                }
             }
             return;
         }
-        while (!ch.queue.empty() && ch.queue.front().ticksLeft <= 0) {
-            if (ch.queue.front().resume) {
-                auto q = ch.queue.front();
-                ch.queue.pop_front();
-                resumeClick(layer, chIdx, q);
-                continue;
-            }
-            bool down = ch.queue.front().down;
-            ch.queue.pop_front();
-            if (down) {
-                ch.releaseShift = ch.shift;
-                ch.holdTicksAfterPress = 0;
-            } else {
-                ch.releaseShift = 0;
-                ch.holdTicksAfterPress = 0;
-            }
-            if (down != ch.appliedInput) {
-                sendButton(layer, chIdx, down);
-            }
-        }
-        for (auto& q : ch.queue) {
-            --q.ticksLeft;
-        }
-        if (ch.queue.empty()) {
-            ch.shift = 0;
+        bool down = false;
+        if (ch.queue.advance(down)) {
+            if (ch.queue.empty()) ch.shift = 0;
+            if (down != ch.appliedInput) sendButton(layer, chIdx, down);
         }
     }
 
@@ -3003,6 +2903,8 @@ namespace {
     }
 
     bool handleSimPortal(PlayerObject* player, GameObject* object, uint64_t bit, CCRect& ghostRect, bool& haveRect) {
+        auto& ignored = buf.ignored[player == buf.ghost1 ? 0 : 1];
+        auto const& startRect = player == buf.ghost1 ? buf.realRect1 : buf.realRect2;
         bool stop = (STOP_TYPES & bit) != 0;
         bool size = (SIZE_TYPES & bit) != 0;
         float speed = (stop || size) ? 0.f : speedPortalValue(object->m_objectID);
@@ -3016,11 +2918,11 @@ namespace {
         }
         if (ghostRect.intersectsRect(object->getObjectRect())) {
             if (stop) {
-                if (!buf.harmless.empty() && vecContains(buf.harmless, object)) return true;
+                if (!ignored.empty() && vecContains(ignored, object)) return true;
                 auto const& r = object->getObjectRect();
-                if (buf.haveStartRects && buf.simTick <= 1 &&
-                    (r.intersectsRect(buf.realRect1) || r.intersectsRect(buf.realRect2))) {
-                    buf.harmless.push_back(object);
+                if (buf.simTick == 0 && player->m_lastActivatedPortal == object && r.intersectsRect(startRect)) {
+                    ignored.push_back(object);
+                    watchRepeatable(object,player);
                     return true;
                 }
                 if (Buffer::portalPredict && isGhost(player) &&
@@ -3028,7 +2930,11 @@ namespace {
                      ghostTeleport(player, object) ||
                      ghostSoloPortal(player, object) ||
                      ghostDualPortal(player, object))) {
-                    buf.harmless.push_back(object);
+                    // A solo portal activated by P2 may just have moved
+                    // that player into the primary simulation slot.
+                    auto* active=buf.simSecond ? player : buf.ghost1;
+                    buf.ignored[active==buf.ghost1?0:1].push_back(object);
+                    watchRepeatable(object,active);
                     haveRect = false;
                     return true;
                 }
@@ -3041,6 +2947,7 @@ namespace {
                     haveRect = false;
                 }
             } else {
+                if (player->m_playerSpeed != speed) buf.transition = buf.simTick;
                 player->m_playerSpeed = speed;
             }
         }
@@ -3061,11 +2968,11 @@ $on_mod(Loaded) {
     buf.snapshots.reserve(64);
     buf.simUsed.reserve(64);
     buf.orbsUsed.reserve(32);
-    buf.simDisabled.reserve(128);
-    buf.simEnabled.reserve(96);
-    buf.harmless.reserve(32);
 
-    spawnExternalWindow();
+    buf.simEnabled.reserve(96);
+    for (auto& list : buf.ignored) list.reserve(32);
+    for (auto& list : buf.repeatable) list.reserve(8);
+
 }
 
 class $modify(BufPlayLayer, PlayLayer) {
@@ -3085,10 +2992,10 @@ class $modify(BufPlayLayer, PlayLayer) {
         if (!player || wasDead || !player->m_isDead) {
             return;
         }
-        if (buf.owner == this) {
-            if (buf.chan[0].appliedInput) sendButton(this, 0, false);
-            if (buf.chan[1].appliedInput) sendButton(this, 1, false);
-        }
+        if (buf.owner != this) return;
+        closeObservation(true);
+        if (buf.chan[0].appliedInput) sendButton(this, 0, false);
+        if (buf.chan[1].appliedInput) sendButton(this, 1, false);
         buf.chan[0].fullReset();
         buf.chan[1].fullReset();
     }
@@ -3098,18 +3005,37 @@ class $modify(BufPlayLayer, PlayLayer) {
             return false;
         }
         dropGhosts();
+        if (this->m_isPlatformer) return true;
         buf.ghost1 = makeGhost(this);
         buf.ghost2 = makeGhost(this);
+        if (!buf.ghost1 || !buf.ghost2) { dropGhosts(); return true; }
         buf.ghostLayerBase = buf.ghostLayer->getChildrenCount();
         buf.chan[0].fullReset();
         buf.chan[1].fullReset();
         buf.owner = this;
+        stats = {};
+        landmarks.fill(Landmark{});
+        attempt=1;
+        tickCount = 0;
+        observeUntil = -1;
+        for (auto& c : buf.chan) { c.holds = {}; c.gaps = {}; }
+        syncHeld(this);
         ensureLevelIndexed(this);
         return true;
     }
 
     void onQuit() {
-        dropGhosts();
+        if (buf.owner == this) {
+            closeObservation();
+#if CBF_REPORT
+            geode::log::info("CBF decisions {} delayed {} survived-window {} died-in-window {} interrupted {} schedule-corrections {} cadence {} timeouts {} unsupported {}",
+                stats.inputs,stats.deferred,stats.survived,stats.died,stats.interrupted,
+                stats.replans,stats.cadenceUses,stats.timeouts,stats.unsupported);
+            geode::log::info("CBF route forecasts {} phrase forecasts {} alternate choices {} trials {} steps {} overflows {}",
+                stats.routeUses,stats.motifUses,stats.extraChoices,stats.trials,stats.steps,stats.overflows);
+#endif
+            dropGhosts();
+        }
         PlayLayer::onQuit();
     }
 
@@ -3120,8 +3046,19 @@ class $modify(BufPlayLayer, PlayLayer) {
         }
         if (buf.chan[0].appliedInput && !buf.chan[0].realInput) sendButton(this, 0, false);
         if (buf.chan[1].appliedInput && !buf.chan[1].realInput) sendButton(this, 1, false);
+        buf.tickLength = TICK;
+        buf.tickDeltaCoord[0] = buf.tickDeltaCoord[1] = 0.f;
+        buf.updatingPlayer = -1;
         buf.chan[0].resetPending();
         buf.chan[1].resetPending();
+        closeObservation();
+        if (++attempt==0) { landmarks.fill(Landmark{}); attempt=1; }
+        for (auto& c : buf.chan) {
+            c.rhythm={};
+            c.holds={};
+            c.gaps={};
+        }
+        buf.chan[0].gapTick = buf.chan[1].gapTick = -1;
         buf.chan[0].pressTick = -1;
         buf.chan[1].pressTick = -1;
         buf.chan[0].rapid = buf.chan[1].rapid = 0;
@@ -3131,6 +3068,9 @@ class $modify(BufPlayLayer, PlayLayer) {
         watched.clear();
         movers.clear();
         dynScanCursor = 0;
+        watchRefresh = -1;
+        watchedPlayers = 0;
+        overflowUntil = -1;
 
         if (buf.ghost1) {
             buf.ghost1->stopAllActions();
@@ -3142,8 +3082,10 @@ class $modify(BufPlayLayer, PlayLayer) {
         }
         sweepGhostLayer();
 
+        buf.resetting = true;
         PlayLayer::resetLevel();
-        syncHeld(this);
+        buf.resetting = false;
+        if (buf.owner == this) syncHeld(this);
     }
 
     void playEndAnimationToPos(CCPoint position) {
@@ -3186,7 +3128,18 @@ class $modify(BufEffectGameObject, EffectGameObject) {
     }
 
     void triggerObject(GJBaseGameLayer* layer, int uniqueID, std::vector<int> const* remapKeys) {
-        if (buf.simulating) return;
+        if (buf.simulating) {
+            if (!layer) { buf.incomplete = true; return; }
+            if (m_objectID == 1049 && m_targetGroupID > 0 && (!remapKeys || remapKeys->empty()))
+                simToggle(layer->getGroup(m_targetGroupID), m_activateGroup);
+            else if (m_objectID == 1268 || isMoverTriggerID(m_objectID) || m_objectID == 1616)
+                buf.incomplete = true;
+            return;
+        }
+        if (!buf.owner || layer != buf.owner) {
+            EffectGameObject::triggerObject(layer, uniqueID, remapKeys);
+            return;
+        }
         if (m_objectID == 1616 && Buffer::predictTriggers && m_targetGroupID > 0) {
             int gid = m_targetGroupID;
             std::erase_if(firedMoves, [gid](FiredMove const& fm) { return fm.targetGroupID == gid; });
@@ -3208,7 +3161,7 @@ class $modify(BufEffectGameObject, EffectGameObject) {
                 }
                 if (firedMoves.size() < 48) {
                     firedMoves.push_back({ this, tickCount, m_targetGroupID });
-                }
+                } else overflowUntil = std::max(overflowUntil,tickCount + st(120));
             }
         }
         EffectGameObject::triggerObject(layer, uniqueID, remapKeys);
@@ -3285,21 +3238,22 @@ class $modify(BufPlayerObject, PlayerObject) {
         bool isP1 = (this == layer->m_player1);
         bool isP2 = (this == layer->m_player2);
 
-        if (isP1) {
+        if (isP1 && dt > 0.f && !buf.resetting) {
             ++tickCount;
+            if (observeUntil >= 0 && tickCount >= observeUntil) closeObservation();
             deliverPending(layer);
         }
 
         int pIdx = isP1 ? 0 : (isP2 ? 1 : -1);
         if (pIdx >= 0) {
             buf.tickStartCoord[pIdx] = travelCoord(this);
-            buf.inRealUpdate = true;
+            buf.updatingPlayer = pIdx;
         }
 
         PlayerObject::update(dt);
 
         if (pIdx >= 0) {
-            buf.inRealUpdate = false;
+            buf.updatingPlayer = -1;
             float delta = travelCoord(this) - buf.tickStartCoord[pIdx];
             if (std::abs(delta) > 0.01f) {
                 buf.tickDeltaCoord[pIdx] = delta;
@@ -3343,7 +3297,7 @@ class $modify(BufPlayerObject, PlayerObject) {
 
     void ringJump(RingObject* ring, bool skipCheck) {
         if (buf.simulating) {
-            if (!isGhost(this) || isOrbUsedByGhost(ring, this)) {
+            if (!isGhost(this) || !ring || isOrbUsedByGhost(ring, this)) {
                 return;
             }
             snapshotObject(ring);
@@ -3354,9 +3308,8 @@ class $modify(BufPlayerObject, PlayerObject) {
             PlayerObject::ringJump(ring, skipCheck);
             if (m_yVelocity != vy || m_isUpsideDown != upsideDown || m_isDashing != dashing || getPosition() != oldPos) {
                 markOrbUsedByGhost(ring, this);
-                if (buf.orbUsedTick < 0) {
-                    buf.orbUsedTick = buf.simTick;
-                }
+                auto& used = buf.orb[this == buf.ghost1 ? 0 : 1];
+                if (!used) used = ring;
             }
             return;
         }
@@ -3365,13 +3318,14 @@ class $modify(BufPlayerObject, PlayerObject) {
 
     void startDashing(DashRingObject* ring) {
         if (buf.simulating && isGhost(this)) {
+            if (!ring) { buf.incomplete = true; return; }
+            snapshotObject(ring);
             if (isOrbUsedByGhost(ring, this)) {
                 return;
             }
             markOrbUsedByGhost(ring, this);
-            if (buf.orbUsedTick < 0) {
-                buf.orbUsedTick = buf.simTick;
-            }
+            auto& used = buf.orb[this == buf.ghost1 ? 0 : 1];
+            if (!used) used = ring;
         }
         PlayerObject::startDashing(ring);
     }
@@ -3405,14 +3359,17 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
             if (!isGhost(player) || !object) return false;
             if (typeinfo_cast<RingObject*>(object)) {
                 if (isOrbUsedByGhost(object, player)) return false;
-                snapshotObject(object);
+                auto& snap = snapshotObject(object);
+                bool secondary = player == buf.ghost2 || buf.g1IsRealP2;
+                if (!object->m_isMultiActivate && (secondary ? snap.byP2 : snap.byP1)) return false;
                 return true;
             }
-            if (isSimUsedByGhost(object, player) || player->m_lastActivatedPortal == object) {
+            if (isSimUsedByGhost(object, player) ||
+                (player->m_lastActivatedPortal == object && (!object->m_isMultiActivate || buf.simTick == 0))) {
                 return false;
             }
             auto& snap = snapshotObject(object);
-            if (buf.simTick <= 1) {
+            if (buf.simTick <= 1 && !object->m_isMultiActivate) {
                 bool realAlreadyTriggered = (player == buf.ghost1)
                     ? (buf.g1IsRealP2 ? snap.byP2 : snap.byP1)
                     : snap.byP2;
@@ -3432,13 +3389,22 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
             GJBaseGameLayer::collisionCheckObjects(player, objects, objectCount, dt);
             return;
         }
+        if (buf.redirected) return;
+        if (!objects || objectCount < 0 || static_cast<size_t>(objectCount) > objects->size() || !isGhost(player)) {
+            buf.incomplete = true;
+            return;
+        }
+        static bool resolving = false;
+        if (resolving) { buf.incomplete = true; return; }
+        struct Release { bool& flag; ~Release() { flag = false; } } release{resolving};
+        resolving = true;
         static std::vector<GameObject*> relevant;
         relevant.clear();
-        if (static_cast<int>(relevant.capacity()) < objectCount + 32) {
-            relevant.reserve(objectCount + 32);
-        }
+        size_t capacity = static_cast<size_t>(objectCount) + 32;
+        if (relevant.capacity() < capacity)
+            relevant.reserve(std::max(capacity, relevant.capacity()*2));
 
-        // O(1) generation-stamped pointer deduplication (zero allocations, zero clear)
+        // Deduplicate injected objects. A crowded bucket falls back to the current list.
         struct DedupSlot {
             GameObject* ptr = nullptr;
             uint32_t gen = 0;
@@ -3469,124 +3435,89 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
         };
 
         constexpr uint64_t keep = COLLIDING_TYPES | INTERACT_TYPES;
-        CCPoint const gPos = player->getPosition();
-        double const gx = gPos.x;
-        double const gy = gPos.y;
-        bool const isSpider = player->m_isSpider;
-        bool const isSideways = player->m_isSideways;
-        bool haveRect = false;
-        CCRect ghostRect;
-        auto& list = *objects;
-
-        for (int i = 0; i < objectCount; ++i) {
-            auto* object = list[i];
-            if (!object || object->m_isDisabled || object->m_isGroupDisabled || object->m_isDecoration) {
-                continue;
-            }
-
-            if (object->m_width <= 45.f && object->m_height <= 45.f &&
-                std::abs(object->m_scaleX) <= 2.5f && std::abs(object->m_scaleY) <= 2.5f) {
-                if (!isSideways && std::abs(object->m_positionX - gx) > 105.0) continue;
-                if (!isSpider && !isSideways && std::abs(object->m_positionY - gy) > 105.0) continue;
-            }
-
-            if (!buf.simDisabled.empty() && vecContains(buf.simDisabled, object)) {
-                continue;
-            }
-
-            auto type = static_cast<unsigned>(object->m_objectType);
-            uint64_t bit = type < 64 ? (1ull << type) : 0;
-            if (keep & bit) {
-                if (buf.haveRealRect && (bit & HAZARD_TYPES)) {
-                    if (!buf.harmless.empty() && vecContains(buf.harmless, object)) continue;
-                    if (buf.simTick <= 1) {
-                        auto const& r = object->getObjectRect();
-                        if (r.intersectsRect(buf.realRect1) || r.intersectsRect(buf.realRect2)) {
-                            buf.harmless.push_back(object);
-                            continue;
-                        }
-                    }
-                }
-                dedupMark(object);
-                relevant.push_back(object);
-                continue;
-            }
-
-            handleSimPortal(player, object, bit, ghostRect, haveRect);
-        }
-
-        if (!movers.empty() || !scriptedObjects.empty()) {
-            auto inject = [&](GameObject* object) {
-                if (!object || object->m_isDisabled || object->m_isGroupDisabled || object->m_isDecoration) return;
-                auto type = static_cast<unsigned>(object->m_objectType);
-                uint64_t bit = type < 64 ? (1ull << type) : 0;
-                if (!(keep & bit)) {
-                    handleSimPortal(player, object, bit, ghostRect, haveRect);
-                    return;
-                }
-                double reach = 130.0 + std::max(std::abs(object->m_width * object->m_scaleX), std::abs(object->m_height * object->m_scaleY));
-                if (!isSideways && std::abs(object->m_positionX - gx) > reach) return;
-                if (!isSpider && !isSideways && std::abs(object->m_positionY - gy) > reach) return;
-                if (!buf.simDisabled.empty() && vecContains(buf.simDisabled, object)) return;
-                if (buf.haveRealRect && (bit & HAZARD_TYPES)) {
-                    if (!buf.harmless.empty() && vecContains(buf.harmless, object)) return;
-                    if (buf.simTick <= 1) {
-                        auto const& r = object->getObjectRect();
-                        if (r.intersectsRect(buf.realRect1) || r.intersectsRect(buf.realRect2)) {
-                            buf.harmless.push_back(object);
-                            return;
-                        }
-                    }
-                }
-                if (dedupMark(object)) {
-                    relevant.push_back(object);
-                }
-            };
-            for (auto const& m : movers) inject(m.object);
-            for (auto const& o : scriptedObjects) {
-                if (!o.mover) inject(o.object);
-            }
-        }
-
         static std::vector<GameObject*> woke;
         woke.clear();
-        if (!buf.simEnabled.empty() && player) {
-            for (auto* object : buf.simEnabled) {
-                if (!object || vecContains(buf.simDisabled, object)) continue;
-                double reach = 160.0 + 0.5 * std::max(std::abs(object->m_width * object->m_scaleX), std::abs(object->m_height * object->m_scaleY));
-                if (std::abs(object->m_positionX - gx) > reach || std::abs(object->m_positionY - gy) > reach) {
-                    continue;
+        struct RestoreGroups {
+            std::vector<GameObject*>& objects;
+            ~RestoreGroups() {
+                for (auto* object : objects) object->m_isGroupDisabled = true;
+                objects.clear();
+            }
+        } restore{woke};
+        CCPoint pos = player->getPosition();
+        bool haveRect = false;
+        CCRect rect;
+        auto visit = [&](GameObject* obj, bool injected) {
+            if (buf.redirected || !obj || obj->m_isDisabled || obj->m_isDecoration || obj->m_isNoTouch) return;
+            int state = overrides.get(obj);
+            if (state < 0 || (obj->m_isGroupDisabled && state != 1)) return;
+            if (!player->m_isSideways) {
+                double range = 105.;
+                if (injected || obj->m_width > 45 || obj->m_height > 45 ||
+                    std::abs(obj->m_scaleX) > 2.5 || std::abs(obj->m_scaleY) > 2.5) {
+                    range = 150. + std::max(std::abs(obj->m_width * obj->m_scaleX),
+                                            std::abs(obj->m_height * obj->m_scaleY));
                 }
-                auto type = static_cast<unsigned>(object->m_objectType);
-                uint64_t bit = type < 64 ? (1ull << type) : 0;
-                if (!(keep & bit)) {
-                    handleSimPortal(player, object, bit, ghostRect, haveRect);
-                    continue;
+                if (std::abs(obj->m_positionX-pos.x) > range ||
+                    (!player->m_isSpider && std::abs(obj->m_positionY-pos.y) > range)) return;
+            }
+            uint64_t bit = typeBit(obj->m_objectType);
+            if (!(keep & bit) || speedPortalValue(obj->m_objectID) > 0.f) {
+                if (handleSimPortal(player,obj,bit,rect,haveRect)) {
+                    if (!haveRect) pos = player->getPosition();
                 }
-                if (object->m_isGroupDisabled) {
-                    object->m_isGroupDisabled = false;
-                    woke.push_back(object);
-                }
-                if (dedupMark(object)) {
-                    relevant.push_back(object);
+                return;
+            }
+            if (!dedupMark(obj)) return;
+            if (obj->m_isGroupDisabled) {
+                woke.push_back(obj);
+                obj->m_isGroupDisabled = false;
+            }
+            // A bounding-box overlap at the start isn't proof a hazard is safe.
+            // Keep it in the native collision check, including on re-entry.
+            relevant.push_back(obj);
+        };
+        if (!needDedup && overrides.count == 0) {
+            // Most lists are static. Do the cheap position checks before scale
+            // or shape tests. Keep unusually large objects in the native pass.
+            for (int i = 0; i < objectCount; ++i) {
+                if (buf.redirected) break;
+                auto* obj = (*objects)[i];
+                if (!obj || obj->m_isDisabled || obj->m_isGroupDisabled ||
+                    obj->m_isDecoration || obj->m_isNoTouch) continue;
+                if (!player->m_isSideways && (std::abs(obj->m_positionX-pos.x) > 105. ||
+                    (!player->m_isSpider && std::abs(obj->m_positionY-pos.y) > 105.)) &&
+                    obj->m_width <= 45 && obj->m_height <= 45 &&
+                    std::abs(obj->m_scaleX) <= 2.5 && std::abs(obj->m_scaleY) <= 2.5) continue;
+                uint64_t bit = typeBit(obj->m_objectType);
+                if ((keep & bit) && ((bit & (HAZARD_TYPES | typeBit(GameObjectType::Solid) |
+                    typeBit(GameObjectType::Slope))) || speedPortalValue(obj->m_objectID) <= 0.f)) {
+                    relevant.push_back(obj);
+                } else if (handleSimPortal(player,obj,bit,rect,haveRect) && !haveRect) {
+                    pos = player->getPosition();
                 }
             }
+        } else {
+            for (int i = 0; i < objectCount; ++i) visit((*objects)[i],false);
         }
+        for (auto const& m : movers) visit(m.object,true);
+        for (auto const& o : scriptedObjects) if (!o.mover) visit(o.object,true);
+        for (auto* obj : buf.simEnabled) visit(obj,true);
 
-        if (!relevant.empty()) {
+        if (!buf.redirected && !relevant.empty()) {
             GJBaseGameLayer::collisionCheckObjects(player, &relevant, static_cast<int>(relevant.size()), dt);
         }
-        for (auto* object : woke) {
-            object->m_isGroupDisabled = true;
-        }
+
     }
 
     void handleButton(bool down, int button, bool isPlayer1) {
-        if (!buf.simulating && button == 1 && !buf.injecting) {
-            auto* layer = GameManager::get()->m_playLayer;
-            recordRealInput(down, isPlayer1, layer);
-            bool held = intercept(this, down, isPlayer1);
-            sweepGhostLayer();
+        if (buf.simulating && static_cast<GJBaseGameLayer*>(this) == buf.owner) return;
+        if (button == 1 && !buf.resetting && !buf.injecting && buf.owner && buf.owner == static_cast<GJBaseGameLayer*>(this) &&
+            GameManager::get()->m_playLayer == buf.owner && !buf.owner->m_isPlatformer) {
+            auto& ch = buf.chan[isPlayer1 ? 0 : 1];
+            if (ch.realInput == down && !ch.queue.empty()) return;
+            if (ch.realInput != down) recordRealInput(down, isPlayer1, buf.owner);
+            bool held = intercept(buf.owner, down, isPlayer1);
             if (held) return;
         }
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
@@ -3594,45 +3525,18 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
 
     void playerTouchedRing(PlayerObject* player, RingObject* ring) {
         if (buf.simulating) {
-            if (!isGhost(player)) return;
+            if (!isGhost(player) || !ring) return;
             snapshotObject(ring);
-            buf.touchedOrb = true;
-            if (buf.firstOrbTick < 0) buf.firstOrbTick = buf.simTick;
-            buf.lastOrbTick = buf.simTick;
-            if (buf.orbUsedTick >= 0 && !isOrbUsedByGhost(ring, player)) {
-                buf.laterOrbTouched = true;
-            }
         }
         GJBaseGameLayer::playerTouchedRing(player, ring);
-
-        bool autoOrb = buf.orbClick || (buf.orbAfterFirst && buf.orbUsedTick >= 0 && !isOrbUsedByGhost(ring, player));
-        if (buf.simulating && autoOrb && !isOrbUsedByGhost(ring, player)) {
-            bool first = (player == buf.ghost1);
-            bool& held = first ? buf.held1 : buf.held2;
-            bool& autoClick = first ? buf.auto1 : buf.auto2;
-            int& autoAt = first ? buf.autoAt1 : buf.autoAt2;
-            int& autoHold = first ? buf.autoHold1 : buf.autoHold2;
-
-            if (buf.orbClickDelay > 0) {
-                if (!held && autoAt == -1) {
-                    autoAt = buf.simTick + buf.orbClickDelay;
-                }
-            } else if (!autoClick) {
-                if (held && buf.simTick > buf.currentDelay && !player->m_isDashing) {
-                    player->releaseButton(PlayerButton::Jump);
-                }
-                if (!held || (buf.simTick > buf.currentDelay && !player->m_isDashing)) {
-                    player->pushButton(PlayerButton::Jump);
-                    autoClick = true;
-                    autoHold = 0;
-                }
-            }
-        }
     }
 
     void flipGravity(PlayerObject* player, bool flip, bool noEffects) {
         if (buf.simulating) {
-            if (isGhost(player)) player->flipGravity(flip, true);
+            if (isGhost(player)) {
+                if (player->m_isUpsideDown != flip) buf.transition = buf.simTick;
+                player->flipGravity(flip, true);
+            }
             return;
         }
         GJBaseGameLayer::flipGravity(player, flip, noEffects);
@@ -3645,6 +3549,7 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
 
     void toggleGroupTriggered(int group, bool activate, std::vector<int> const& remapKeys, int triggerID, int controlID) {
         if (buf.simulating) {
+            if (!remapKeys.empty()) { buf.incomplete = true; return; }
             if (auto* objects = this->getGroup(group)) {
                 simToggle(objects, activate);
             }
@@ -3654,7 +3559,11 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
     }
 
     void spawnGroup(int group, bool ordered, double delay, std::vector<int> const& remapKeys, int triggerID, int controlID) {
-        if (buf.simulating) return;
+        if (buf.simulating) { buf.incomplete = true; return; }
+        if (!buf.owner || static_cast<GJBaseGameLayer*>(this) != buf.owner) {
+            GJBaseGameLayer::spawnGroup(group, ordered, delay, remapKeys, triggerID, controlID);
+            return;
+        }
         if (Buffer::predictTriggers && delay > 0.0 && !ordered && remapKeys.empty() && group > 0) {
             if (pendingSpawns.size() >= 48 && lastPruneTick != tickCount) {
                 lastPruneTick = tickCount;
@@ -3663,33 +3572,33 @@ class $modify(BufBaseGameLayer, GJBaseGameLayer) {
             if (pendingSpawns.size() < 64) {
                 float tickLength = (buf.tickLength > 0.05f && buf.tickLength < 1.f) ? buf.tickLength : TICK;
                 pendingSpawns.push_back({ group, tickCount + static_cast<int>(std::lround(delay * 60.0 / tickLength)) });
-            }
+            } else overflowUntil = std::max(overflowUntil,tickCount + st(120));
         }
         GJBaseGameLayer::spawnGroup(group, ordered, delay, remapKeys, triggerID, controlID);
     }
 
     void toggleGroup(int id, bool activate) {
-        if (buf.simulating) return;
+        if (buf.simulating) { simToggle(this->getGroup(id),activate); return; }
         GJBaseGameLayer::toggleGroup(id, activate);
     }
 
     void pickupItem(EffectGameObject* object) {
-        if (buf.simulating) return;
+        if (buf.simulating) { buf.incomplete = true; return; }
         GJBaseGameLayer::pickupItem(object);
     }
 
     void updateCounters(int itemId, int value) {
-        if (buf.simulating) return;
+        if (buf.simulating) { buf.incomplete = true; return; }
         GJBaseGameLayer::updateCounters(itemId, value);
     }
 
     void activateItemEditTrigger(ItemTriggerGameObject* object) {
-        if (buf.simulating) return;
+        if (buf.simulating) { buf.incomplete = true; return; }
         GJBaseGameLayer::activateItemEditTrigger(object);
     }
 
     void activateItemCompareTrigger(ItemTriggerGameObject* object, std::vector<int> const& remapKeys) {
-        if (buf.simulating) return;
+        if (buf.simulating) { buf.incomplete = true; return; }
         GJBaseGameLayer::activateItemCompareTrigger(object, remapKeys);
     }
 
